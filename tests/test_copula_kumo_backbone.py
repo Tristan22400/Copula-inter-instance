@@ -35,9 +35,10 @@ def test_kumo_backbone_feeds_the_copula_head() -> None:
     torch.manual_seed(0)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = build_copula_transformer(_cfg()).to(device)
-    assert isinstance(model.feature_extractor, KumoFeatureBackbone)
+    trunk = model.feature_extractor
+    assert isinstance(trunk, KumoFeatureBackbone)
     assert model.feature_dim == 512 and model.backbone_name == "kumo_small"
-    assert isinstance(model.feature_extractor.core.icl_block.head, torch.nn.Identity)
+    assert isinstance(trunk.core.icl_block.head, torch.nn.Identity)
     model.train()
     B, P, N, d = 2, 16, 6, 5
     batch = {

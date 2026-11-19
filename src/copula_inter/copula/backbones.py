@@ -10,7 +10,7 @@ marginal used for the PIT.
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.nn as nn
@@ -36,12 +36,12 @@ class KumoFeatureBackbone(nn.Module):
     column is numerical (the copula features are continuous).
     """
 
-    def __init__(self, core: nn.Module) -> None:
+    def __init__(self, core: Any) -> None:  # sdm's _KumoTabular (attributes read dynamically)
         super().__init__()
         head = core.icl_block.head
         self.feature_dim = int(head[0].in_features)
         core.icl_block.head = nn.Identity()
-        self.core = core
+        self.core: Any = core
 
     def forward(self, X: torch.Tensor, y_train: torch.Tensor) -> torch.Tensor:
         """(B, T, d) features and (B, P) context targets -> (B, T - P, feature_dim)."""
@@ -50,12 +50,12 @@ class KumoFeatureBackbone(nn.Module):
         return out
 
 
-def _load_kumo(size: str, pretrained: bool) -> KumoFeatureBackbone:
+def _load_kumo(size: Literal["small", "medium", "large"], pretrained: bool) -> KumoFeatureBackbone:
     """Kumo Tabular regressor of the given size (weights from HF nvidia/Kumo-Tabular when pretrained)."""
     from sdm import Task
     from sdm.models import KumoTabular
 
-    model = KumoTabular(task=Task.regression, size=size, pretrained=pretrained)  # type: ignore[arg-type]
+    model = KumoTabular(task=Task.regression, size=size, pretrained=pretrained)
     core = model.models[Task.regression]
     core.train()
     return KumoFeatureBackbone(core)
