@@ -1,7 +1,10 @@
-"""Copula backbone: build the TabICL trunk and strip its quantile decoder.
+"""Copula backbone: build the trunk and strip its quantile decoder.
 
-cfg.model.backbone selects the trunk ("tabicl" is the only one). This is
-independent of the marginal used for the PIT.
+cfg.model.backbone selects the trunk: "tabicl" (TabICL v2, pretrained or from cfg.tabicl.arch)
+or "kumo_small" (NVIDIA Kumo Tabular-S regressor from kumo_upstream/, pretrained unless
+cfg.model.kumo_pretrained=false). Either maps (X (B, T, d), z_train (B, P)) to features of the
+N = T - P test rows, the input of the decoder it replaces. This is independent of the
+marginal used for the PIT.
 """
 
 from __future__ import annotations
@@ -17,9 +20,45 @@ from copula_inter.backend_registry import COPULA_BACKBONES
 from tabicl._model.tabicl import TabICL
 
 __all__ = [
+    "KumoFeatureBackbone",
     "load_raw_backbone",
     "strip_decoder",
 ]
+
+
+class KumoFeatureBackbone(nn.Module):
+    """Kumo Tabular's regressor core without its quantile head.
+
+    core is sdm's _KumoTabular: row embedding (interleaved column / row attention, Fourier cell
+    embeddings), row projection and the ICL transformer, whose head
+    (Linear(c, 2c), GELU, Linear(2c, 999)) is replaced by nn.Identity, so the output is the
+    RMS-normed ICL state of each test row (feature_dim = c, 512 for the small model). Every
+    column is numerical (the copula features are continuous).
+    """
+
+    def __init__(self, core: nn.Module) -> None:
+        super().__init__()
+        head = core.icl_block.head
+        self.feature_dim = int(head[0].in_features)
+        core.icl_block.head = nn.Identity()
+        self.core = core
+
+    def forward(self, X: torch.Tensor, y_train: torch.Tensor) -> torch.Tensor:
+        """(B, T, d) features and (B, P) context targets -> (B, T - P, feature_dim)."""
+        categorical = torch.zeros(X.shape[0], X.shape[-1], dtype=torch.bool, device=X.device)
+        out: torch.Tensor = self.core(x=X, y=y_train.to(X.dtype), categorical_mask=categorical)
+        return out
+
+
+def _load_kumo(size: str, pretrained: bool) -> KumoFeatureBackbone:
+    """Kumo Tabular regressor of the given size (weights from HF nvidia/Kumo-Tabular when pretrained)."""
+    from sdm import Task
+    from sdm.models import KumoTabular
+
+    model = KumoTabular(task=Task.regression, size=size, pretrained=pretrained)  # type: ignore[arg-type]
+    core = model.models[Task.regression]
+    core.train()
+    return KumoFeatureBackbone(core)
 
 
 def _load_pretrained_tabicl(ckpt_name: str, recompute: bool = False) -> TabICL:
@@ -80,11 +119,18 @@ def load_raw_backbone(name: str, cfg: DictConfig) -> nn.Module:
         if pretrained:
             return _load_pretrained_tabicl(cfg.tabicl.ckpt, recompute=recompute)
         return _build_tabicl_scratch(cfg)
+    if name == "kumo_small":
+        return _load_kumo("small", pretrained=bool(cfg.model.get("kumo_pretrained", True)))
     raise ValueError(f"Unknown copula backbone {name!r}; expected one of {list(COPULA_BACKBONES)}.")
 
 
 def strip_decoder(module: Any) -> int:
-    """Replace module.icl_predictor.decoder with nn.Identity and return feature_dim (the decoder's input size)."""
+    """Replace module.icl_predictor.decoder with nn.Identity and return feature_dim (the decoder's input size).
+
+    A KumoFeatureBackbone strips its head at construction and only reports its feature_dim.
+    """
+    if isinstance(module, KumoFeatureBackbone):
+        return module.feature_dim
     decoder = module.icl_predictor.decoder
     first_linear = decoder[0]  # nn.Sequential(Linear, GELU, Linear)
     in_features = first_linear.in_features

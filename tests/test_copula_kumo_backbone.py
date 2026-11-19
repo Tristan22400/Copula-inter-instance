@@ -1,0 +1,66 @@
+"""The Kumo Tabular backbone behind the Gaussian copula head (model.backbone=kumo_small)."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+from omegaconf import DictConfig, OmegaConf
+
+from copula_inter.config_path import compose_config, config_dir
+from copula_inter.copula.backbones import KumoFeatureBackbone
+from copula_inter.copula.model import build_copula_transformer
+
+pytest.importorskip("sdm.prior", reason="needs the vendored sdm (kumo_upstream/ on PYTHONPATH)")
+
+
+def _cfg(pretrained: bool = False, unfreeze: bool = True) -> DictConfig:
+    cfg = OmegaConf.create(
+        {
+            "model": {
+                "backbone": "kumo_small",
+                "kumo_pretrained": pretrained,
+                "rank": 8,
+                "correlation_parametrization": "covnorm",
+                "unfreeze_backbone": unfreeze,
+            },
+            "tabicl": {},
+            "lora": {"enabled": False},
+        }
+    )
+    assert isinstance(cfg, DictConfig)
+    return cfg
+
+
+def test_kumo_backbone_feeds_the_copula_head() -> None:
+    torch.manual_seed(0)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = build_copula_transformer(_cfg()).to(device)
+    assert isinstance(model.feature_extractor, KumoFeatureBackbone)
+    assert model.feature_dim == 512 and model.backbone_name == "kumo_small"
+    assert isinstance(model.feature_extractor.core.icl_block.head, torch.nn.Identity)
+    model.train()
+    B, P, N, d = 2, 16, 6, 5
+    batch = {
+        "x_train": torch.randn(B, P, d, device=device),
+        "x_test": torch.randn(B, N, d, device=device),
+        "z_train": torch.randn(B, P, device=device),
+    }
+    out = model(batch)
+    assert out["W"].shape == (B, N, 8) and out["s"].shape == (B, N)
+    assert torch.isfinite(out["W"]).all() and torch.isfinite(out["s"]).all()
+    (out["W"].square().sum() + out["s"].sum()).backward()
+    assert model.copula_head.weight.grad is not None
+    trunk_grads = [p.grad for p in model.feature_extractor.parameters() if p.grad is not None]
+    assert trunk_grads and any(float(g.abs().sum()) > 0 for g in trunk_grads)
+
+
+def test_frozen_kumo_backbone_trains_only_the_head() -> None:
+    model = build_copula_transformer(_cfg(unfreeze=False))
+    trainable = {n for n, p in model.named_parameters() if p.requires_grad}
+    assert trainable == {"copula_head.weight", "copula_head.bias"}
+
+
+def test_kumo_preset_composes() -> None:
+    cfg = compose_config(config_dir(__file__), "config", ["model=copula_kumo_small", "experiment=scm_residual"])
+    assert cfg.model.backbone == "kumo_small" and cfg.model.kumo_pretrained
+    assert cfg.tabicl.pit_ckpt is not None and cfg.data.scm_residual.enabled
