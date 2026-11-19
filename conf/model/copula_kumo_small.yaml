@@ -6,6 +6,9 @@
 model:
   backbone: kumo_small
   kumo_pretrained: true      # false: random init with the small model's shape
+  # Recompute each transformer block in backward: B=8 tables of 1,024 rows x 100 columns
+  # otherwise exceed a 48 GB GPU (Kumo trains 8 per 80 GB H100 with torch.compile).
+  kumo_checkpoint_activations: true
   rank: 128
   sigma_jitter: 1.0e-4
   unfreeze_backbone: true

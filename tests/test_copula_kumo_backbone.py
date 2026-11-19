@@ -13,7 +13,7 @@ from copula_inter.copula.model import build_copula_transformer
 pytest.importorskip("sdm.prior", reason="needs the vendored sdm (kumo_upstream/ on PYTHONPATH)")
 
 
-def _cfg(pretrained: bool = False, unfreeze: bool = True) -> DictConfig:
+def _cfg(pretrained: bool = False, unfreeze: bool = True, checkpoint: bool = False) -> DictConfig:
     cfg = OmegaConf.create(
         {
             "model": {
@@ -22,6 +22,7 @@ def _cfg(pretrained: bool = False, unfreeze: bool = True) -> DictConfig:
                 "rank": 8,
                 "correlation_parametrization": "covnorm",
                 "unfreeze_backbone": unfreeze,
+                "kumo_checkpoint_activations": checkpoint,
             },
             "tabicl": {},
             "lora": {"enabled": False},
@@ -31,10 +32,11 @@ def _cfg(pretrained: bool = False, unfreeze: bool = True) -> DictConfig:
     return cfg
 
 
-def test_kumo_backbone_feeds_the_copula_head() -> None:
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_kumo_backbone_feeds_the_copula_head(checkpoint: bool) -> None:
     torch.manual_seed(0)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = build_copula_transformer(_cfg()).to(device)
+    model = build_copula_transformer(_cfg(checkpoint=checkpoint)).to(device)
     trunk = model.feature_extractor
     assert isinstance(trunk, KumoFeatureBackbone)
     assert model.feature_dim == 512 and model.backbone_name == "kumo_small"

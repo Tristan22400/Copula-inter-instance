@@ -9,11 +9,13 @@ marginal used for the PIT.
 
 from __future__ import annotations
 
+import functools
 import os
 from typing import Any, Literal
 
 import torch
 import torch.nn as nn
+import torch.utils.checkpoint
 from omegaconf import DictConfig
 
 from copula_inter.backend_registry import COPULA_BACKBONES
@@ -34,14 +36,24 @@ class KumoFeatureBackbone(nn.Module):
     (Linear(c, 2c), GELU, Linear(2c, 999)) is replaced by nn.Identity, so the output is the
     RMS-normed ICL state of each test row (feature_dim = c, 512 for the small model). Every
     column is numerical (the copula features are continuous).
+
+    checkpoint_activations recomputes each KumoTabularTransformerBlock in the backward pass
+    (torch.utils.checkpoint, non-reentrant), as Kumo's train.py does above its memory threshold:
+    a 1,024-row, 100-column table holds ~1e5 cell tokens per encoder layer otherwise.
     """
 
-    def __init__(self, core: Any) -> None:  # sdm's _KumoTabular (attributes read dynamically)
+    def __init__(self, core: Any, checkpoint_activations: bool = False) -> None:  # sdm's _KumoTabular
         super().__init__()
         head = core.icl_block.head
         self.feature_dim = int(head[0].in_features)
         core.icl_block.head = nn.Identity()
         self.core: Any = core
+        if checkpoint_activations:
+            from sdm.models.kumo.tabular.block import KumoTabularTransformerBlock
+
+            for block in core.modules():
+                if isinstance(block, KumoTabularTransformerBlock):
+                    block.forward = functools.partial(_checkpointed, block.forward)
 
     def forward(self, X: torch.Tensor, y_train: torch.Tensor) -> torch.Tensor:
         """(B, T, d) features and (B, P) context targets -> (B, T - P, feature_dim)."""
@@ -50,7 +62,16 @@ class KumoFeatureBackbone(nn.Module):
         return out
 
 
-def _load_kumo(size: Literal["small", "medium", "large"], pretrained: bool) -> KumoFeatureBackbone:
+def _checkpointed(function: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run function under activation checkpointing while gradients are on."""
+    if torch.is_grad_enabled():
+        return torch.utils.checkpoint.checkpoint(function, *args, use_reentrant=False, **kwargs)
+    return function(*args, **kwargs)
+
+
+def _load_kumo(
+    size: Literal["small", "medium", "large"], pretrained: bool, checkpoint_activations: bool = False
+) -> KumoFeatureBackbone:
     """Kumo Tabular regressor of the given size (weights from HF nvidia/Kumo-Tabular when pretrained)."""
     from sdm import Task
     from sdm.models import KumoTabular
@@ -58,7 +79,7 @@ def _load_kumo(size: Literal["small", "medium", "large"], pretrained: bool) -> K
     model = KumoTabular(task=Task.regression, size=size, pretrained=pretrained)
     core = model.models[Task.regression]
     core.train()
-    return KumoFeatureBackbone(core)
+    return KumoFeatureBackbone(core, checkpoint_activations=checkpoint_activations)
 
 
 def _load_pretrained_tabicl(ckpt_name: str, recompute: bool = False) -> TabICL:
@@ -120,7 +141,11 @@ def load_raw_backbone(name: str, cfg: DictConfig) -> nn.Module:
             return _load_pretrained_tabicl(cfg.tabicl.ckpt, recompute=recompute)
         return _build_tabicl_scratch(cfg)
     if name == "kumo_small":
-        return _load_kumo("small", pretrained=bool(cfg.model.get("kumo_pretrained", True)))
+        return _load_kumo(
+            "small",
+            pretrained=bool(cfg.model.get("kumo_pretrained", True)),
+            checkpoint_activations=bool(cfg.model.get("kumo_checkpoint_activations", False)),
+        )
     raise ValueError(f"Unknown copula backbone {name!r}; expected one of {list(COPULA_BACKBONES)}.")
 
 
