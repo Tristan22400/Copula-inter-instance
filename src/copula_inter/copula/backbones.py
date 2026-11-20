@@ -42,8 +42,11 @@ class KumoFeatureBackbone(nn.Module):
     a 1,024-row, 100-column table holds ~1e5 cell tokens per encoder layer otherwise.
     """
 
-    def __init__(self, core: Any, checkpoint_activations: bool = False) -> None:  # sdm's _KumoTabular
+    def __init__(
+        self, core: Any, checkpoint_activations: bool = False, zero_as_missing: bool = False
+    ) -> None:  # sdm's _KumoTabular
         super().__init__()
+        self.zero_as_missing = zero_as_missing
         head = core.icl_block.head
         self.feature_dim = int(head[0].in_features)
         core.icl_block.head = nn.Identity()
@@ -56,7 +59,16 @@ class KumoFeatureBackbone(nn.Module):
                     block.forward = functools.partial(_checkpointed, block.forward)
 
     def forward(self, X: torch.Tensor, y_train: torch.Tensor) -> torch.Tensor:
-        """(B, T, d) features and (B, P) context targets -> (B, T - P, feature_dim)."""
+        """(B, T, d) features and (B, P) context targets -> (B, T - P, feature_dim).
+
+        zero_as_missing: a cell exactly 0 in a column that is not all 0 becomes NaN, so Kumo's
+        cell embedding imputes it and adds its learned missingness vector. The Kumo-prior
+        episodes store a missing cell as 0 (its context mean after standardization), and an
+        observed continuous value is exactly 0 with probability 0; an all-0 column is padding.
+        """
+        if self.zero_as_missing:
+            zero = X == 0
+            X = X.masked_fill(zero & ~zero.all(dim=1, keepdim=True), float("nan"))
         categorical = torch.zeros(X.shape[0], X.shape[-1], dtype=torch.bool, device=X.device)
         out: torch.Tensor = self.core(x=X, y=y_train.to(X.dtype), categorical_mask=categorical)
         return out
@@ -70,7 +82,10 @@ def _checkpointed(function: Any, *args: Any, **kwargs: Any) -> Any:
 
 
 def _load_kumo(
-    size: Literal["small", "medium", "large"], pretrained: bool, checkpoint_activations: bool = False
+    size: Literal["small", "medium", "large"],
+    pretrained: bool,
+    checkpoint_activations: bool = False,
+    zero_as_missing: bool = False,
 ) -> KumoFeatureBackbone:
     """Kumo Tabular regressor of the given size (weights from HF nvidia/Kumo-Tabular when pretrained)."""
     from sdm import Task
@@ -79,7 +94,7 @@ def _load_kumo(
     model = KumoTabular(task=Task.regression, size=size, pretrained=pretrained)
     core = model.models[Task.regression]
     core.train()
-    return KumoFeatureBackbone(core, checkpoint_activations=checkpoint_activations)
+    return KumoFeatureBackbone(core, checkpoint_activations=checkpoint_activations, zero_as_missing=zero_as_missing)
 
 
 def _load_pretrained_tabicl(ckpt_name: str, recompute: bool = False) -> TabICL:
@@ -145,6 +160,7 @@ def load_raw_backbone(name: str, cfg: DictConfig) -> nn.Module:
             "small",
             pretrained=bool(cfg.model.get("kumo_pretrained", True)),
             checkpoint_activations=bool(cfg.model.get("kumo_checkpoint_activations", False)),
+            zero_as_missing=bool(cfg.model.get("kumo_zero_as_missing", False)),
         )
     raise ValueError(f"Unknown copula backbone {name!r}; expected one of {list(COPULA_BACKBONES)}.")
 

@@ -67,3 +67,32 @@ def test_kumo_preset_composes() -> None:
     cfg = compose_config(config_dir(__file__), "config", ["model=copula_kumo_small", "experiment=scm_residual"])
     assert cfg.model.backbone == "kumo_small" and cfg.model.kumo_pretrained
     assert cfg.tabicl.pit_ckpt is not None and cfg.data.scm_residual.enabled
+
+
+def test_zero_as_missing_feeds_exact_zeros_as_nan_but_keeps_padding_columns() -> None:
+    import torch.nn as nn
+
+    from copula_inter.copula.backbones import KumoFeatureBackbone
+
+    class _Icl(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.head = nn.Sequential(nn.Linear(4, 8))
+
+    class _Core(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.icl_block = _Icl()
+            self.seen: list[torch.Tensor] = []
+
+        def forward(self, x: torch.Tensor, y: torch.Tensor, categorical_mask: torch.Tensor) -> torch.Tensor:
+            self.seen.append(x)
+            return torch.zeros(x.shape[0], x.shape[1] - y.shape[1], 4)
+
+    core = _Core()
+    X = torch.tensor([[[0.0, 1.0, 0.0], [2.0, 0.0, 0.0], [3.0, 4.0, 0.0]]])  # column 2 is padding
+    KumoFeatureBackbone(core, zero_as_missing=True)(X, torch.zeros(1, 2))
+    seen = core.seen[0]
+    assert seen[0, 0, 0].isnan() and seen[0, 1, 1].isnan()
+    assert not seen[..., 2].isnan().any() and int(seen.isnan().sum()) == 2
+    KumoFeatureBackbone(_Core(), zero_as_missing=False)  # default keeps zeros
