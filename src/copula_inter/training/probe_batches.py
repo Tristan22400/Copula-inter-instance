@@ -87,6 +87,20 @@ def _build_synthetic_kernel_batches(cfg: DictConfig, device: str) -> dict[str, d
     probe_N_min = int(bcfg.get("probe_N_min", 8))
     probe_N_max = int(bcfg.get("probe_N_max", 1024))
 
+    # The probes are pure-GP episodes of one forced kernel family: an SCM residual run
+    # (data.scm_residual.enabled) would otherwise draw SCM tables and its episode filters
+    # reject most of them, so generate_fixed_gp_batch runs out of top-up rounds.
+    probe_data: dict = {
+        "kernel": None,
+        "systematic_composition": False,
+        "P_min": probe_P_min,
+        "P_max": probe_P_max,
+        "N_min": probe_N_min,
+        "N_max": probe_N_max,
+    }
+    if cfg.data.get("scm_residual") is not None:
+        probe_data["scm_residual"] = {"enabled": False}
+
     batches: dict[str, dict] = {}
     for family in families:
         if family not in KERNEL_REGISTRY:
@@ -94,19 +108,7 @@ def _build_synthetic_kernel_batches(cfg: DictConfig, device: str) -> dict[str, d
         family_seed = _name_seed(base_seed, family)
         synth_cfg = OmegaConf.merge(
             cfg,
-            OmegaConf.create(
-                {
-                    "seed": family_seed,
-                    "data": {
-                        "kernel": family,
-                        "systematic_composition": False,
-                        "P_min": probe_P_min,
-                        "P_max": probe_P_max,
-                        "N_min": probe_N_min,
-                        "N_max": probe_N_max,
-                    },
-                }
-            ),
+            OmegaConf.create({"seed": family_seed, "data": probe_data | {"kernel": family}}),
         )
         episodes = generate_fixed_gp_batch(synth_cfg, n_episodes, return_kernel_metadata=True)
         batch = collate_fn(episodes)
