@@ -25,6 +25,11 @@ defaults:
 
 seed: 42
 
+model:
+  num_components: 1
+  mixture_weights: global  # global or context attention; used when num_components > 1
+  mixture_means: false  # per-component mean mu_k (Gaussian mixture copula); needs num_components > 1
+
 # Multi-process parallel dataset generation only (src/copula_inter/generate_pit_dataset.py,
 # launched via scripts/generate_dataset.sh's GEN_WORKERS) -- ignored by
 # train.py. worker_id/num_workers default to 0/1 (single process, original
@@ -36,6 +41,7 @@ num_workers: 1
 
 wandb:
   project: copula-inter-instance
+  name: null  # optional short display name for a run
   entity: null   # override with your wandb username/org
 
 training:

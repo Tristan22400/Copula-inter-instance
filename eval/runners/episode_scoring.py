@@ -43,8 +43,8 @@ from copula_inter.copula.attainable import (
     expected_copula_nll,
     pit_moments,
 )
-from copula_inter.copula.loss import y_space_nll
-from copula_inter.copula.model import low_rank_correlation
+from copula_inter.copula.loss import copula_log_density, y_space_nll
+from copula_inter.copula.model import build_copula, low_rank_correlation
 from copula_inter.data.gp_bayes import bayes_predictive
 from copula_inter.marginal.pit import (
     TabICLLike,
@@ -140,19 +140,33 @@ def _eval_icl_episode(
         }
         with torch.no_grad():
             out = icl_model(batch)
-            Sigma_icl = low_rank_correlation(
-                out["W"],
-                out.get("s"),
-                parametrization=getattr(icl_model, "correlation_parametrization", "covnorm"),
-                lam=out.get("lam"),
+            parametrization = getattr(icl_model, "correlation_parametrization", "covnorm")
+            mixture = (
+                build_copula(out, getattr(icl_model, "sigma_jitter", 1e-4), parametrization)
+                if "mixture_logits" in out
+                else None
+            )
+            Sigma_icl = (
+                mixture.correlation_summary()
+                if mixture is not None
+                else low_rank_correlation(
+                    out["W"],
+                    out.get("s"),
+                    parametrization=parametrization,
+                    lam=out.get("lam"),
+                )
             )  # (1, N, N)
         R_icl = Sigma_icl[0, :N, :N]
-        nlls["icl"] = corr_nll_single(R_icl, z_test)
+        test_mask = torch.ones(1, N, dtype=torch.bool, device=device)
+        nlls["icl"] = (
+            corr_nll_single(R_icl, z_test)
+            if mixture is None
+            else -float(copula_log_density(mixture, z_test.unsqueeze(0), test_mask)) / N
+        )
         R_dict["icl"] = R_icl
         if marginal_pit is not None:
-            test_mask = torch.ones(1, N, dtype=torch.bool, device=device)
             icl_parts = y_space_nll(
-                Sigma_icl[:, :N, :N],
+                Sigma_icl[:, :N, :N] if mixture is None else mixture,
                 marginal_pit["z_test"].to(device).unsqueeze(0),
                 marginal_pit["log_pdf_test"].to(device).unsqueeze(0),
                 test_mask,
@@ -831,6 +845,8 @@ def _score_episode(
         "n_test": ep["z_test"].shape[0],
         "kernel": _kernel_composition_label(ep),
     }
+    if getattr(ctx.icl_model, "num_components", 1) > 1 and "icl" in efficiency:
+        efficiency["icl_correlation_summary"] = efficiency.pop("icl")
     if efficiency:
         # Expected copula NLL per point under M (see _attainable_rows); 0 = independence.
         meta["copula_efficiency"] = efficiency

@@ -20,6 +20,7 @@ import sys
 import numpy as np
 import torch
 
+from copula_inter.copula.loss import copula_log_density
 from eval.data.eeg_tasks import hassan_batches
 from eval.runners.eeg_joint_eval import (
     EegJointEvalSpec,
@@ -27,7 +28,6 @@ from eval.runners.eeg_joint_eval import (
     _load_models,
     _pit,
     _tensors,
-    copula_scores,
 )
 
 
@@ -49,12 +49,12 @@ def main() -> None:
             x_tr, y_tr, x_te, y_te = _tensors(batch, dev)
             with torch.no_grad():
                 pit = _pit(models, x_tr, y_tr, x_te, y_te, 5, seed=b_no)
-                U, D = _copula_factor(models.copula, x_tr, pit["z_train"], x_te)
+                prediction = _copula_factor(models.copula, x_tr, pit["z_train"], x_te)
             z = pit["z_test"].float()
             zs.append(z.double().cpu().numpy())
             lps.append(pit["log_pdf_test"].double().cpu().numpy())
-            cop.append(copula_scores(U, D, z))
-            S = (U @ U.transpose(1, 2)).double().cpu().numpy()  # off-diagonal of Sigma
+            cop.append(-copula_log_density(prediction, z, torch.ones_like(z, dtype=torch.bool)).cpu().numpy())
+            S = prediction.correlation_summary().double().cpu().numpy()
             rows_t = np.rint(batch.x_test[0, :, 0] * 256).astype(int)
             rows_e = batch.x_test[0, :, 1:].argmax(1)
             adj = (rows_e[:, None] == rows_e[None]) & (np.abs(rows_t[:, None] - rows_t[None]) == 1)

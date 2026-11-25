@@ -220,6 +220,7 @@ def _log_train_step(
     amp_scale = bundle.scaler.get_scale() if bundle.scaler is not None else 1.0
     cop_val = parts["copula"].item()
     mar_val = parts["marginal"].item()
+    mixture_metrics: dict[str, float] = {}
     with torch.no_grad():
         w_norm_mean = float(out["W"].float().norm(dim=-1).mean().item())
         Sigma_dense = Sigma.dense()
@@ -227,6 +228,9 @@ def _log_train_step(
         # Count batches where _safe_cholesky replaced a non-finite slice.
         sigma_nonfinite = int((~torch.isfinite(Sigma_dense).flatten(1).all(-1)).sum().item())
         del Sigma_dense
+        if Sigma.U.shape[1] > 1:
+            for k, weight in enumerate(Sigma.weights.mean(dim=0).tolist()):
+                mixture_metrics[f"train/mixture_weight/{k}"] = weight
 
     perf = timer.readout(step)
     step_ms = perf["step_ms"]
@@ -244,6 +248,7 @@ def _log_train_step(
 
     wandb.log(
         {
+            **mixture_metrics,
             "train/y_nll_total": loss_val,
             "train/y_nll_copula": cop_val,
             "train/y_nll_marginal": mar_val,

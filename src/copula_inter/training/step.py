@@ -11,10 +11,10 @@ from torch.amp import GradScaler, autocast
 from torch.utils.flop_counter import FlopCounterMode
 
 from copula_inter.copula.loss import y_space_nll
-from copula_inter.copula.model import low_rank_correlation_factor
+from copula_inter.copula.model import build_copula
 
 if TYPE_CHECKING:
-    from copula_inter.copula.correlation import LowRankCorrelationFactor
+    from copula_inter.copula.correlation import GaussianCopulaMixture
 
 
 def cosine_lr_lambda(step: int, warmup: int, total: int, lr_min_frac: float) -> float:
@@ -37,7 +37,7 @@ def _forward_and_loss(
     parametrization: str = "covnorm",
     phase_start: Callable[[], Any] = lambda: None,
     phase_end: Callable[[str, Any], None] = lambda name, start: None,
-) -> tuple[dict[str, torch.Tensor], LowRankCorrelationFactor, dict[str, torch.Tensor], torch.Tensor]:
+) -> tuple[dict[str, torch.Tensor], GaussianCopulaMixture, dict[str, torch.Tensor], torch.Tensor]:
     """Forward pass and loss: the weighted Y-space NLL.
 
     phase_start/phase_end time the phases (no-ops by default).
@@ -49,16 +49,7 @@ def _forward_and_loss(
 
     # Loss in float32 — Cholesky / log-det want full precision.
     ev_loss0 = phase_start()
-    s = out.get("s")
-    lam = out.get("lam")
-    # Sigma stays factored (U U^T + diag(D)) for the O(N r^2) NLL; call .dense() for the matrix.
-    Sigma = low_rank_correlation_factor(
-        out["W"].float(),
-        s.float() if s is not None else None,
-        jitter=jitter,
-        parametrization=parametrization,
-        lam=lam.float() if lam is not None else None,
-    )
+    Sigma = build_copula({key: value.float() for key, value in out.items()}, jitter, parametrization)
     parts = y_space_nll(
         Sigma,
         batch["z_test"].float(),
@@ -118,7 +109,7 @@ def _run_train_step(
     parametrization: str = "covnorm",
 ) -> tuple[
     dict[str, torch.Tensor],
-    LowRankCorrelationFactor,
+    GaussianCopulaMixture,
     dict[str, torch.Tensor],
     torch.Tensor,
     torch.Tensor,

@@ -623,6 +623,8 @@ def init_wandb_run(cfg: DictConfig, dataset_name: str, t: DictConfig) -> None:
         [
             ("rank", "r"),
             ("sigma_jitter", "jit"),
+            ("num_components", "k"),
+            ("mixture_weights", "gate"),
             ("d_model", "dm"),
             ("n_heads", "h"),
             ("n_layers_s1", "s1"),
@@ -659,7 +661,7 @@ def init_wandb_run(cfg: DictConfig, dataset_name: str, t: DictConfig) -> None:
     wandb.init(
         project=cfg.wandb.project,
         entity=cfg.wandb.entity if cfg.wandb.entity else None,
-        name=run_name,
+        name=cfg.wandb.get("name") or os.environ.get("WANDB_NAME") or run_name,
         config=config_dict(cfg),
     )
 

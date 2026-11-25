@@ -16,6 +16,7 @@ import sys
 import numpy as np
 import torch
 
+from copula_inter.copula.loss import copula_log_density
 from eval.data.eeg_tasks import hassan_batches
 from eval.runners.eeg_joint_eval import (
     EegJointEvalSpec,
@@ -24,7 +25,6 @@ from eval.runners.eeg_joint_eval import (
     _normalize,
     _pit,
     _tensors,
-    copula_scores,
     episode_scores,
 )
 
@@ -56,8 +56,10 @@ def main() -> None:
             ctr_t = torch.from_numpy(ctr.astype(np.float32)).to(dev)
             cte_t = torch.from_numpy(cte.astype(np.float32)).to(dev)
             with torch.no_grad():
-                U, D = _copula_factor(models.copula, ctr_t, pit["z_train"], cte_t)
-            sc = episode_scores(log_pdf, copula_scores(U, D, z))
+                prediction = _copula_factor(models.copula, ctr_t, pit["z_train"], cte_t)
+            sc = episode_scores(
+                log_pdf, -copula_log_density(prediction, z, torch.ones_like(z, dtype=torch.bool)).cpu().numpy()
+            )
             row[how] = float(np.mean(sc["ll_copula"]))
         print(
             f"{marginal} {mode} N={n} M={m}: indep {np.mean(sc['ll_indep']):.3f}  "

@@ -43,7 +43,8 @@ def test_oom_unwinds_train_step_graph(monkeypatch: MonkeyPatch) -> None:
     }
     graph_ref = {}
 
-    def fake_correlation(W: torch.Tensor, _s: Any, jitter: float, **_kwargs: Any) -> Any:
+    def fake_copula(out: dict[str, torch.Tensor], _jitter: float, _parametrization: str) -> Any:
+        W = out["W"]
         graph_ref["tensor"] = weakref.ref(W)
         return W[..., :1] @ W[..., :1].transpose(-1, -2)
 
@@ -53,7 +54,7 @@ def test_oom_unwinds_train_step_graph(monkeypatch: MonkeyPatch) -> None:
 
     from copula_inter.training import step as training_core
 
-    monkeypatch.setattr(training_core, "low_rank_correlation_factor", fake_correlation)
+    monkeypatch.setattr(training_core, "build_copula", fake_copula)
     monkeypatch.setattr(training_core, "y_space_nll", fake_nll)
 
     def fail_step(*_args: Any, **_kwargs: Any) -> None:

@@ -19,13 +19,13 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from copula_inter.copula.correlation import LowRankCorrelationFactor
+from copula_inter.copula.correlation import GaussianCopulaMixture, LowRankCorrelationFactor, mixture_latent
 
 if TYPE_CHECKING:
     from matplotlib.figure import Figure
 
 
-def _safe_cholesky(K: torch.Tensor, max_attempts: int = 8) -> torch.Tensor:
+def _safe_cholesky(K: torch.Tensor, max_attempts: int = 8, initial_jitter: float = 1e-6) -> torch.Tensor:
     """Cholesky of K + jitter I with adaptive jitter.
 
     Non-finite matrix slices are replaced by identity; otherwise K is symmetrized
@@ -34,6 +34,7 @@ def _safe_cholesky(K: torch.Tensor, max_attempts: int = 8) -> torch.Tensor:
     Args:
         K: (..., n, n) symmetric matrix.
         max_attempts: number of jitter increases.
+        initial_jitter: starting diagonal regularizer, or zero to try the unmodified matrix first.
 
     Returns:
         (..., n, n) lower-triangular factor.
@@ -48,12 +49,12 @@ def _safe_cholesky(K: torch.Tensor, max_attempts: int = 8) -> torch.Tensor:
     # Symmetrize to eliminate floating-point asymmetry from batched matmuls.
     K = 0.5 * (K + K.transpose(-2, -1))
 
-    jitter = 1e-6
+    jitter = initial_jitter
     for _ in range(max_attempts):
         try:
             return torch.linalg.cholesky(K + jitter * eye)
         except torch.linalg.LinAlgError:
-            jitter *= 10
+            jitter = jitter * 10 if jitter else 1e-6
     raise RuntimeError(
         f"Cholesky failed after {max_attempts} attempts "
         f"(final jitter={jitter:.0e}, shape={K.shape[-2:]}, "
@@ -514,7 +515,7 @@ def oracle_copula_nll(
 
 
 def y_space_nll(
-    Sigma: torch.Tensor | LowRankCorrelationFactor,
+    Sigma: torch.Tensor | LowRankCorrelationFactor | GaussianCopulaMixture,
     z_test: torch.Tensor,
     log_pdf_test: torch.Tensor,
     test_mask: torch.Tensor,
@@ -534,6 +535,11 @@ def y_space_nll(
     Returns:
         dict with total, copula and marginal, per-instance means averaged over the batch.
     """
+    if isinstance(Sigma, GaussianCopulaMixture):
+        if Sigma.U.shape[1] == 1:
+            return _y_space_nll_lowrank(Sigma.component(0), z_test, log_pdf_test, test_mask)
+        copula = -copula_log_density(Sigma, z_test, test_mask).to(Sigma.U.dtype)
+        return _reduce_factored_nll(copula, log_pdf_test, test_mask)
     if isinstance(Sigma, LowRankCorrelationFactor):
         return _y_space_nll_lowrank(Sigma, z_test, log_pdf_test, test_mask)
 
@@ -572,28 +578,43 @@ def y_space_nll(
     }
 
 
-def _y_space_nll_lowrank(
-    factor: LowRankCorrelationFactor,
-    z_test: torch.Tensor,
-    log_pdf_test: torch.Tensor,
-    test_mask: torch.Tensor,
-) -> dict:
-    """y_space_nll for Sigma = U U^T + diag(D) without forming Sigma.
+def copula_log_density(mixture: GaussianCopulaMixture, z_test: torch.Tensor, test_mask: torch.Tensor) -> torch.Tensor:
+    """Summed copula log-density per episode, marginalized over one component draw.
 
-    With U~ = D^{-1/2} U, z~ = D^{-1/2} z and M = I_r + U~^T U~ = L L^T:
-
-        log|Sigma| = sum_i log D_i + log|M|
-        z^T Sigma^{-1} z = ||z~||^2 - ||L^{-1} U~^T z~||^2
-
-    Padded rows have U=0, D=1, z=0. Computed in float64.
+    Without means: log sum_k pi_k N(z; 0, R_k) - sum_i log phi(z_i), z = Phi^{-1}(u).
+    With means M_k: log sum_k pi_k N(t; M_k, R_k) - sum_i log g_i(t_i), where
+    t_i = F_i^{-1}(u_i) and F_i, g_i are the marginal mixture CDF and density.
+    The -log(2 pi)/2 constants cancel between the two terms and are dropped.
     """
-    out_dtype = factor.U.dtype
-    mask = test_mask.bool()
-    n_test = mask.sum(-1).to(out_dtype)  # (B,)
+    b, k, n, _ = mixture.U.shape
+    factors = LowRankCorrelationFactor(mixture.U.flatten(0, 1), mixture.D.flatten(0, 1))
+    log_weights = mixture.logits.double().log_softmax(dim=-1)
+    valid = test_mask.bool()
+    if mixture.M is None or k == 1:
+        z = z_test[:, None].expand(b, k, n).reshape(b * k, n)
+        mask = test_mask[:, None].expand(b, k, n).reshape(b * k, n)
+        scores = _factor_log_density(factors, z, mask, initial_jitter=0).reshape(b, k)
+        return torch.logsumexp(log_weights + scores, dim=-1)
 
-    U = factor.U.double() * mask.unsqueeze(-1)  # (B, N, r)
-    D = torch.where(mask, factor.D.double(), torch.ones_like(factor.D, dtype=torch.float64))
-    z = z_test.double() * mask
+    means = mixture.M.double().masked_fill(~valid[:, None], 0)
+    t = mixture_latent(z_test.double().masked_fill(~valid, 0), means, mixture.logits)
+    x = (t[:, None] - means).masked_fill(~valid[:, None], 0)  # (B, K, N)
+    mask = valid[:, None].expand(b, k, n).reshape(b * k, n)
+    # log N(x; 0, R_k) - sum_i log phi(x_i), then add back sum_i log phi(x_i).
+    scores = _factor_log_density(factors, x.reshape(b * k, n), mask, initial_jitter=0).reshape(b, k)
+    joint = torch.logsumexp(log_weights + scores - 0.5 * x.square().sum(-1), dim=-1)
+    marginals = torch.logsumexp(log_weights[..., None] - 0.5 * x.square(), dim=1)  # (B, N)
+    return joint - marginals.masked_fill(~valid, 0).sum(-1)
+
+
+def _factor_log_density(
+    factor: LowRankCorrelationFactor, z_test: torch.Tensor, test_mask: torch.Tensor, initial_jitter: float = 1e-6
+) -> torch.Tensor:
+    """Summed Gaussian copula log-density per episode via Woodbury in float64."""
+    mask = test_mask.bool()
+    U = factor.U.double().masked_fill(~mask.unsqueeze(-1), 0)
+    D = factor.D.double().masked_fill(~mask, 1)
+    z = z_test.double().masked_fill(~mask, 0)
 
     d_isqrt = D.rsqrt()
     U_t = U * d_isqrt.unsqueeze(-1)  # Ũ = D^{-1/2} U
@@ -602,7 +623,7 @@ def _y_space_nll_lowrank(
     r = U.shape[-1]
     eye_r = torch.eye(r, dtype=torch.float64, device=U.device)
     M = eye_r + U_t.transpose(-1, -2) @ U_t  # (B, r, r)
-    L_M = _safe_cholesky(M)
+    L_M = _safe_cholesky(M, initial_jitter=initial_jitter)
 
     log_det = D.log().sum(-1) + 2.0 * L_M.diagonal(dim1=-2, dim2=-1).clamp_min(1e-300).log().sum(-1)
     w = torch.linalg.solve_triangular(L_M, (U_t.transpose(-1, -2) @ z_t.unsqueeze(-1)), upper=False).squeeze(
@@ -610,22 +631,30 @@ def _y_space_nll_lowrank(
     )  # L^{-1} Ũ^T z̃, (B, r)
     quad = (z_t * z_t).sum(-1) - (w * w).sum(-1)  # z^T Σ^{-1} z
 
-    n_safe = n_test.clamp(min=1)
-    copula = (0.5 * (log_det + quad - (z * z).sum(-1))).to(out_dtype) / n_safe
-    marginal = -log_pdf_test.sum(-1) / n_safe
+    return -0.5 * (log_det + quad - (z * z).sum(-1))
 
+
+def _reduce_factored_nll(
+    copula_sum: torch.Tensor, log_pdf_test: torch.Tensor, test_mask: torch.Tensor
+) -> dict[str, torch.Tensor]:
+    mask = test_mask.bool()
+    n_test = mask.sum(-1).to(copula_sum.dtype)
     valid = n_test > 0
-    if not valid.any():
-        zero = factor.U.sum() * 0.0
-        return {"total": zero, "copula": zero, "marginal": zero}
+    n_safe = n_test.clamp_min(1)
+    copula = (copula_sum / n_safe).masked_fill(~valid, 0).sum() / valid.sum().clamp_min(1)
+    marginal_sum = -log_pdf_test.masked_fill(~mask, 0).sum(-1)
+    marginal = (marginal_sum / n_safe).masked_fill(~valid, 0).sum() / valid.sum().clamp_min(1)
+    return {"total": copula + marginal, "copula": copula, "marginal": marginal}
 
-    copula_mean = copula[valid].mean()
-    marginal_mean = marginal[valid].mean()
-    return {
-        "total": copula_mean + marginal_mean,
-        "copula": copula_mean,
-        "marginal": marginal_mean,
-    }
+
+def _y_space_nll_lowrank(
+    factor: LowRankCorrelationFactor,
+    z_test: torch.Tensor,
+    log_pdf_test: torch.Tensor,
+    test_mask: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+    copula_sum = -_factor_log_density(factor, z_test, test_mask).to(factor.U.dtype)
+    return _reduce_factored_nll(copula_sum, log_pdf_test, test_mask)
 
 
 def gp_oracle_y_nll(

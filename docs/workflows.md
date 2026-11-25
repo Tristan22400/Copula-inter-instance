@@ -265,6 +265,42 @@ context, to beat the context mean by at least 1% in query MSE. Set either thresh
 logs how many episodes each gate checks and rejects by split mode and context size.
 Use a new dataset directory when generating shards with these gates.
 
+### Compare Gaussian copula mixtures
+
+For a matched pilot on the live GP prior, use
+`model=copula_nano model.rank=32 training.live_generation=true`
+and keep the PIT checkpoint, seeds and training budget fixed. Use a distinct
+checkpoint directory and a short `wandb.name` for each variant. The standard GP preset has the
+TabICLv2 SCM residual prior disabled.
+
+| Variant | Additional model overrides |
+|---|---|
+| Single Gaussian | `model.num_components=1 model.mixture_weights=global` |
+| Two components, context attention | `model.num_components=2 model.mixture_weights=context` |
+| Three components, global | `model.num_components=3 model.mixture_weights=global` |
+| Three components, context attention | `model.num_components=3 model.mixture_weights=context` |
+| Five components, global | `model.num_components=5 model.mixture_weights=global` |
+| Five components, context attention | `model.num_components=5 model.mixture_weights=context` |
+| Ten components, context attention | `model.num_components=10 model.mixture_weights=context` |
+| Twenty components, context attention | `model.num_components=20 model.mixture_weights=context` |
+
+Add `model.mixture_means=true` (needs `num_components > 1`) to give each
+component a mean mu_k next to its correlation R_k: the copula of the Gaussian
+mixture, scored at t_i = F_i^{-1}(u_i) with F_i the marginal mixture CDF. With
+one component a mean leaves the copula unchanged, so K=1 is the baseline for
+both families. The beyondarena and EEG runners that rebuild a mixture from
+saved arrays do not carry the means yet.
+
+Evaluate each checkpoint on the same held-out episodes and with the same
+frozen marginal and PIT. Save each run's per-episode scores with
+`output.dump_episodes`, verify the episode IDs match, and compare the
+`icl` total using `paired_compare cluster=episode` for independent synthetic
+episodes. Report candidate-minus-baseline joint NLL
+in nats per valid query point. Whole-episode likelihood marginalizes one
+component for the full query set. Partition scores average separately
+evaluated subset likelihoods.
+
+
 ### Fine-tune on real ERA5
 
 Instead of synthetic GP kernels, this samples a random region and grid

@@ -21,7 +21,7 @@ import torch.nn as nn
 from omegaconf import DictConfig
 
 from copula_inter.baselines.gp_mle import GP_LR_MLE, fit_gp_baseline_nll
-from copula_inter.copula.model import build_sigma
+from copula_inter.copula.model import build_copula, build_sigma
 from copula_inter.era5.fetch import fetch as fetch_era5
 from copula_inter.era5.io import load_era5_data, safe_cholesky
 from copula_inter.era5.probe import build_era5_probe
@@ -429,7 +429,12 @@ def _era5_viz_fig(
     for i in range(len(vb["days"])):
         z_train_v = torch.as_tensor(vb["z_train_per_day"][i], dtype=torch.float32, device=device).unsqueeze(0)
         out_v = model({"x_train": x_train_v, "z_train": z_train_v, "x_test": x_test_v})
-        Sigma_v = build_sigma(out_v, cfg, jitter=jitter)[0].float().cpu().numpy()
+        if "mixture_logits" in out_v:
+            mixture = build_copula(out_v, jitter, cfg.model.get("correlation_parametrization", "covnorm"))
+            k = int(rng_v.choice(mixture.U.shape[1], p=mixture.logits[0].double().softmax(-1).cpu().numpy()))
+            Sigma_v = mixture.component(k).dense()[0].float().cpu().numpy()
+        else:
+            Sigma_v = build_sigma(out_v, cfg, jitter=jitter)[0].float().cpu().numpy()
         z_shared = rng_v.standard_normal(vb["D"])
         dist_i, y_mean_i, y_std_i = vb["dists_per_day"][i], vb["y_mean_per_day"][i], vb["y_std_per_day"][i]
         pred_field = _era5_viz_field(Sigma_v, dist_i, y_mean_i, y_std_i, z_shared, device)
@@ -521,9 +526,15 @@ def _era5_z_samples_fig(
     x_test_v = torch.as_tensor(vb["x_test_norm"], dtype=torch.float32, device=device).unsqueeze(0)
     z_train_v = torch.as_tensor(vb["z_train_per_day"][0], dtype=torch.float32, device=device).unsqueeze(0)
     out_v = model({"x_train": x_train_v, "z_train": z_train_v, "x_test": x_test_v})
-    Sigma_v = build_sigma(out_v, cfg, jitter=jitter)[0].float().cpu().numpy()
+    if "mixture_logits" in out_v:
+        mixture = build_copula(out_v, jitter, cfg.model.get("correlation_parametrization", "covnorm"))
+        weights = mixture.logits[0].double().softmax(-1).cpu().numpy()
+        cholesky = [safe_cholesky(mixture.component(k).dense()[0].cpu().numpy()) for k in range(len(weights))]
+    else:
+        weights = None
+        Sigma_v = build_sigma(out_v, cfg, jitter=jitter)[0].float().cpu().numpy()
+        cholesky = [safe_cholesky(Sigma_v)]
     L_indep = np.eye(vb["D"])
-    L_model = safe_cholesky(Sigma_v)
     L_gp = safe_cholesky(_era5_viz_gp_correlation(gp0))
 
     rng_s = np.random.default_rng(vb["seed"] + 1)
@@ -531,7 +542,8 @@ def _era5_z_samples_fig(
     for _ in range(n_samples):
         z_shared = rng_s.standard_normal(vb["D"])
         independent_fields.append(L_indep @ z_shared)
-        predicted_fields.append(L_model @ z_shared)
+        k = int(rng_s.choice(len(cholesky), p=weights)) if weights is not None else 0
+        predicted_fields.append(cholesky[k] @ z_shared)
         gp_fields.append(L_gp @ z_shared)
 
     return plot_z_predictor_samples(

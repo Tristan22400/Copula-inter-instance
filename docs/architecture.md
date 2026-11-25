@@ -22,6 +22,14 @@ correlation from the context features and the context's `z_train`.
 (`model.unfreeze_backbone`). The marginal stays frozen there and is improved
 separately by *Phase A* (`copula_inter.finetune_marginal`).
 
+With `model.num_components > 1`, the copula backbone emits one low-rank
+factor per component. The mixture uses a single vector of weights per
+episode. The weights can be global or computed by masked context
+self-attention with a learned readout seed per component. Likelihood sums
+the query contributions within each component before marginalizing
+the component. Sampling draws a component once per trajectory. The weighted
+correlation matrix summarizes latent second moments for plots.
+
 ## Data flow
 
 ```

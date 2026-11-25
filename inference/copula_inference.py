@@ -18,7 +18,8 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 from scipy.stats import norm
 
-from copula_inter.copula.model import CopulaTabICL, build_copula_transformer, low_rank_correlation
+from copula_inter.copula.correlation import GaussianCopulaMixture
+from copula_inter.copula.model import CopulaTabICL, build_copula, build_copula_transformer
 from copula_inter.marginal.pit import load_tabicl, normalize_features, normalize_targets, run_pit
 
 if TYPE_CHECKING:
@@ -31,6 +32,7 @@ __all__ = [
     "loo_pit",
     "load_copula_model",
     "get_test_correlation",
+    "get_test_copula",
     "sample_trajectories",
 ]
 
@@ -186,20 +188,13 @@ def load_copula_model(
 
 
 @torch.no_grad()
-def get_test_correlation(
+def get_test_copula(
     copula_model: CopulaTabICL,
     X_train: np.ndarray,
     Z_train: np.ndarray,
     X_test: np.ndarray,
-) -> np.ndarray:
-    """The copula model's (N, N) test correlation, symmetrized with a unit diagonal.
-
-    Args:
-        copula_model: loaded CopulaTabICL.
-        X_train: (P, d).
-        Z_train: (P,) Gaussianized residuals.
-        X_test: (N, d).
-    """
+) -> GaussianCopulaMixture:
+    """Normalized component factors and logits for one episode, on the model's device."""
     device = next(copula_model.parameters()).device
     dtype = next(copula_model.parameters()).dtype
 
@@ -209,8 +204,21 @@ def get_test_correlation(
 
     batch = {"x_train": x_train_t, "x_test": x_test_t, "z_train": z_train_t}
     out = copula_model(batch)
-    Sigma = low_rank_correlation(out["W"], out["s"])  # (1, N, N)
+    return build_copula(
+        out,
+        getattr(copula_model, "sigma_jitter", 1e-4),
+        getattr(copula_model, "correlation_parametrization", "covnorm"),
+    )
 
+
+def get_test_correlation(
+    copula_model: CopulaTabICL,
+    X_train: np.ndarray,
+    Z_train: np.ndarray,
+    X_test: np.ndarray,
+) -> np.ndarray:
+    """Weighted latent correlation summary with a unit diagonal."""
+    Sigma = get_test_copula(copula_model, X_train, Z_train, X_test).correlation_summary()
     R = Sigma[0].cpu().numpy()
     R = 0.5 * (R + R.T)
     np.fill_diagonal(R, 1.0)
@@ -220,7 +228,7 @@ def get_test_correlation(
 def sample_trajectories(
     quantile_grid: np.ndarray,
     probs: np.ndarray,
-    R: np.ndarray,
+    R: np.ndarray | GaussianCopulaMixture,
     n_samples: int,
     eps_reg: float = 1e-6,
     rng: Optional[np.random.Generator] = None,
@@ -232,7 +240,7 @@ def sample_trajectories(
     Args:
         quantile_grid: (n_test, Q), quantile_grid[i, j] = F_i^{-1}(probs[j]).
         probs: (Q,) levels.
-        R: (n_test, n_test) correlation (np.eye for independence).
+        R: dense correlation (np.eye for independence) or one episode of mixture factors.
         n_samples: number of trajectories.
         eps_reg: diagonal jitter.
         rng: optional np.random.Generator.
@@ -243,15 +251,18 @@ def sample_trajectories(
     if rng is None:
         rng = np.random.default_rng()
 
-    n_test = R.shape[0]
-    R_safe = R + eps_reg * np.eye(n_test)
-    # Add jitter, then renormalize to a unit diagonal.
-    scale = np.sqrt(np.diag(R_safe))
-    R_safe = R_safe / np.outer(scale, scale)
-    L = np.linalg.cholesky(R_safe)
-
-    eps = rng.standard_normal((n_samples, n_test))
-    z = eps @ L.T  # (n_samples, n_test)
+    n_test = quantile_grid.shape[0]
+    if isinstance(R, GaussianCopulaMixture):
+        if R.D.shape[0] != 1:
+            raise ValueError("sample_trajectories expects one episode")
+        generator = torch.Generator(device=R.U.device).manual_seed(int(rng.integers(2**63 - 1)))
+        z = R.sample(n_samples, generator)[:, 0].detach().cpu().numpy()
+    else:
+        R_safe = R + eps_reg * np.eye(n_test)
+        scale = np.sqrt(np.diag(R_safe))
+        R_safe = R_safe / np.outer(scale, scale)
+        L = np.linalg.cholesky(R_safe)
+        z = rng.standard_normal((n_samples, n_test)) @ L.T
     p = norm.cdf(z)
 
     lo, hi = probs[0], probs[-1]

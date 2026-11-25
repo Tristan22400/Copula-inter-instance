@@ -44,6 +44,8 @@ import torch
 from omegaconf import MISSING
 
 from copula_inter.artifacts import atomic_write, canonical_digest
+from copula_inter.copula.correlation import GaussianCopulaMixture
+from copula_inter.copula.loss import copula_log_density
 from eval.runners.hydra_cli import check_choice, check_choices, hydra_entry
 
 if TYPE_CHECKING:
@@ -275,19 +277,15 @@ def _pit(
 
 def _copula_factor(
     cop: CopulaTabICL, x_tr: torch.Tensor, z_tr: torch.Tensor, x_te: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """(U (B, N, r), D (B, N)) of the copula's correlation over the targets, one batched forward."""
-    from copula_inter.copula.model import low_rank_correlation_factor
+) -> GaussianCopulaMixture:
+    from copula_inter.copula.model import build_copula
 
     out = cop({"x_train": x_tr, "x_test": x_te, "z_train": z_tr.float()})
-    sv = out.get("s")
-    fac = low_rank_correlation_factor(
-        out["W"].float(),
-        None if sv is None else sv.float(),
+    return build_copula(
+        {key: value.float() for key, value in out.items()},
+        jitter=cop.sigma_jitter,
         parametrization=cop.correlation_parametrization,
-        lam=out.get("lam"),
     )
-    return fac.U, fac.D
 
 
 def _ar_log_pdf(
@@ -466,10 +464,11 @@ def _score_unit(spec: EegJointEvalSpec, unit: _Unit, models: _Models, dev: torch
         B, N = y_te.shape
         with torch.no_grad():
             pit = _pit(models, x_tr, y_tr, x_te, y_te, spec.k_folds, seed=spec.seed + b_no)
-            U, D = _copula_factor(models.copula, x_tr, pit["z_train"], x_te)
+            prediction = _copula_factor(models.copula, x_tr, pit["z_train"], x_te)
         z = pit["z_test"].float()
         log_pdf = pit["log_pdf_test"].double().cpu().numpy()
-        sc = episode_scores(log_pdf, copula_scores(U, D, z))
+        summed_nll = -copula_log_density(prediction, z, torch.ones_like(z, dtype=torch.bool))
+        sc = episode_scores(log_pdf, summed_nll.cpu().numpy())
         ll_ar = np.full(B, np.nan)
         want = unit.family == "arcnp" and b_no in set(unit.ar_select.tolist())
         if want:  # Bruinsma: one random order, as nps.ar_loglik
@@ -478,9 +477,22 @@ def _score_unit(spec: EegJointEvalSpec, unit: _Unit, models: _Models, dev: torch
         for b in range(B):
             if n_checked >= spec.check.episodes:
                 break
-            ks_c[b], ks_i[b] = marginal_ks(U[b], D[b], spec.check.samples, gen)
+            if prediction.U.shape[1] == 1:
+                ks_c[b], ks_i[b] = marginal_ks(prediction.U[b, 0], prediction.D[b, 0], spec.check.samples, gen)
+            else:
+                from scipy.stats import kstest
+
+                sub = GaussianCopulaMixture(
+                    prediction.U[b : b + 1].double().cpu(),
+                    prediction.D[b : b + 1].double().cpu(),
+                    prediction.logits[b : b + 1].double().cpu(),
+                )
+                draws = sub.sample(spec.check.samples, gen)[:, 0]
+                independent = torch.randn(draws.shape, generator=gen, dtype=draws.dtype)
+                ks_c[b] = np.mean(kstest(draws.numpy(), "norm", axis=0).statistic)
+                ks_i[b] = np.mean(kstest(independent.numpy(), "norm", axis=0).statistic)
             n_checked += 1
-        diag = (U * U).sum(-1) + D
+        diag = (prediction.weights.unsqueeze(-1) * (prediction.U.square().sum(-1) + prediction.D)).sum(dim=1)
         cols["index"].append(batch.index)
         cols["n_context_rows"].append(np.full(B, y_tr.shape[1]))
         cols["n_target_rows"].append(np.full(B, N))
@@ -628,11 +640,9 @@ def _timing(spec: EegJointEvalSpec, models: _Models, data_dir: str, dev: torch.d
         def copula() -> torch.Tensor:
             with torch.no_grad():
                 pit = _pit(models, x_tr, y_tr, x_te, y_te, spec.k_folds, seed=spec.seed)
-                U, D = _copula_factor(models.copula, x_tr, pit["z_train"], x_te)
+                prediction = _copula_factor(models.copula, x_tr, pit["z_train"], x_te)
                 q, lv = _quantiles(models, x_tr, y_tr, x_te)
-                e1 = torch.randn(S, B, U.shape[-1], device=dev, dtype=U.dtype)
-                e2 = torch.randn(S, B, N, device=dev, dtype=U.dtype)
-                zs = torch.einsum("sbr,bnr->sbn", e1, U) + e2 * D.clamp_min(0).sqrt()
+                zs = prediction.sample(S)
                 return _inverse_cdf(q, lv, torch.special.ndtr(zs.double()))
 
         def ar() -> torch.Tensor:
