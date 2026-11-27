@@ -393,8 +393,9 @@ With $m=\mathbb E[z]$ (the marginals' bias), it also splits $R^\dagger$'s gain:
 $\mathrm{corr}(M-mm^\top)$ models dependence only, the best $R$ fitted to
 $M-mm^\top$ adds the trade against over/under-dispersion, and $R^\dagger$ adds the bias.
 
-`attainable.bayes_draws=262144` (off by default, ~20 s per episode) adds the Bayes
-reference (`copula_inter.data.gp_bayes`): θ is importance-sampled from the generator's
+`attainable.theta_bayes_draws=262144` (off by default, ~20 s per episode) adds the θ-Bayes
+reference (`copula_inter.data.gp_bayes`; keys `theta_bayes_*`, `marg_theta_bayes_attainable`,
+`oracle_theta_bayes`, named `bayes_*` before 2026-11-27): θ is importance-sampled from the generator's
 prior given the context, with the kernel family, active dims and hidden kernel warp kept
 known, and $M_{\text{Bayes}}$ from its predictive gives $R_{\text{Bayes}}$ (full rank and
 each rank $r$), scored under the true $M$. It is a warp-known reference that roughly bounds a

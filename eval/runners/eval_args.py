@@ -281,12 +281,14 @@ class AttainableSpec:
     ranks: list[int] = field(default_factory=lambda: [1, 2, 4, 16])
     # L-BFGS iterations of each R_dagger fit.
     max_iter: int = 500
-    # Prior draws of theta for the Bayes reference (copula_inter.data.gp_bayes): the best Gaussian
-    # copula and the predictive NLL with theta marginalised given the context. 0 = off (default:
-    # it adds ~20 s per episode); the 2026-11 attainable_bayes runs used 262144.
-    bayes_draws: int = 0
+    # Prior draws of theta for the theta-Bayes reference (copula_inter.data.gp_bayes): the best
+    # Gaussian copula and the predictive NLL with theta marginalised given the context, but the
+    # kernel family/chain, active dims and hidden warped inputs x_kernel known -- not the Bayes
+    # predictive of a context-only model. 0 = off (default: it adds ~20 s per episode); the
+    # 2026-11 attainable_bayes runs (keys bayes_* then) used 262144.
+    theta_bayes_draws: int = 0
     # Mixture components kept from those draws (priority sampling).
-    bayes_keep: int = 4096
+    theta_bayes_keep: int = 4096
 
 
 @dataclass
@@ -400,8 +402,8 @@ def validate_eval_spec(spec: EvalSpec) -> None:
     check_choice("baselines.gp_mean", spec.baselines.gp_mean, GP_MEANS)
     if spec.attainable.n_samples < 2 or spec.attainable.max_iter < 1 or min(spec.attainable.ranks, default=1) < 1:
         raise ValueError("attainable.n_samples must be >= 2, attainable.max_iter and every attainable.ranks >= 1")
-    if spec.attainable.bayes_draws < 0 or spec.attainable.bayes_keep < 1:
-        raise ValueError("attainable.bayes_draws must be >= 0 and attainable.bayes_keep >= 1")
+    if spec.attainable.theta_bayes_draws < 0 or spec.attainable.theta_bayes_keep < 1:
+        raise ValueError("attainable.theta_bayes_draws must be >= 0 and attainable.theta_bayes_keep >= 1")
     if spec.era5.enabled:
         if spec.dataset_dir is not None:
             raise ValueError("era5.enabled and dataset_dir are mutually exclusive episode sources.")

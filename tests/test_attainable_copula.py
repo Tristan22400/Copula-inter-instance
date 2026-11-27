@@ -157,7 +157,10 @@ def test_attainable_rows_on_a_live_episode() -> None:
     marginal_pit = _marginal_pit(ep, tabicl, k_folds=2, device=device)
     ctx: Any = SimpleNamespace(
         spec=SimpleNamespace(
-            attainable=AttainableSpec(n_samples=4096, max_iter=200, ranks=[1], bayes_draws=2048, bayes_keep=128), seed=0
+            attainable=AttainableSpec(
+                n_samples=4096, max_iter=200, ranks=[1], theta_bayes_draws=2048, theta_bayes_keep=128
+            ),
+            seed=0,
         ),
         prior_cfg=OmegaConf.to_container(cfg.data),
         tabicl_marginal=tabicl,
@@ -171,7 +174,7 @@ def test_attainable_rows_on_a_live_episode() -> None:
     rows, eff = _attainable_rows(
         ctx, ep, 0, marginal_pit, {"oracle": R_po, "icl": torch.eye(n)}, {"oracle": 0.0, "icl": 0.0}
     )
-    for key in ("marg_attainable", "marg_attainable_lowrank", "marg_bayes_attainable", "oracle_bayes"):
+    for key in ("marg_attainable", "marg_attainable_lowrank", "marg_theta_bayes_attainable", "oracle_theta_bayes"):
         parts = rows[key]
         assert all(math.isfinite(v) for v in parts.values()), key
         assert parts["total"] == pytest.approx(parts["marginal"] + parts["copula"], abs=1e-4)
@@ -184,14 +187,19 @@ def test_attainable_rows_on_a_live_episode() -> None:
     assert eff["icl"] == pytest.approx(0.0, abs=1e-9)  # R = I
     assert eff["m_diag"] > 0
     # R_bayes is fit to M_bayes, so it cannot beat R_dagger on the true M; on its own M it beats I.
-    assert eff["attainable"] <= eff["bayes_attainable"] + 1e-6
-    assert eff["bayes_attainable_self"] <= 1e-9 and eff["bayes_ess"] >= 1.0
+    assert eff["attainable"] <= eff["theta_bayes_attainable"] + 1e-6
+    assert eff["theta_bayes_attainable_self"] <= 1e-9 and eff["theta_bayes_ess"] >= 1.0
     # R_dagger is optimal on M, so it beats the copulas fitted to Cov(z) and every Bayes rank.
-    for key in ("attainable_centered", "bayes_attainable_centered", "bayes_attainable_r1", "bayes_attainable_r2"):
+    for key in (
+        "attainable_centered",
+        "theta_bayes_attainable_centered",
+        "theta_bayes_attainable_r1",
+        "theta_bayes_attainable_r2",
+    ):
         assert eff["attainable"] <= eff[key] + 1e-6, key
-    assert eff["attainable"] <= eff["corr_z"] + 1e-6 and eff["attainable"] <= eff["bayes_corr_z"] + 1e-6
-    assert eff["mean_bias_sq"] >= 0 and -1.0 - 1e-9 <= eff["bayes_bias_cos"] <= 1.0 + 1e-9
-    assert "icl_bayes_offdiag_corr" not in eff  # R_icl = I has no off-diagonal pattern
+    assert eff["attainable"] <= eff["corr_z"] + 1e-6 and eff["attainable"] <= eff["theta_bayes_corr_z"] + 1e-6
+    assert eff["mean_bias_sq"] >= 0 and -1.0 - 1e-9 <= eff["theta_bayes_bias_cos"] <= 1.0 + 1e-9
+    assert "icl_theta_bayes_offdiag_corr" not in eff  # R_icl = I has no off-diagonal pattern
     assert eff["icl_offdiag_abs"] == pytest.approx(0.0, abs=1e-9)
 
     # Without a TabICL marginal (or a known theta) nothing is computed.
@@ -212,7 +220,7 @@ def _bayes_cfg() -> Any:
 def test_bayes_predictive_is_a_normalised_mixture_between_prior_and_known_theta() -> None:
     """Weights sum to 1, RNG states are restored, and on average the Bayes NLL lies between the known-theta
     posterior's (a lower bound in expectation) and the prior's."""
-    from copula_inter.data.gp_bayes import bayes_predictive
+    from copula_inter.data.gp_bayes import theta_bayes_predictive
 
     cfg = _bayes_cfg()
     torch.manual_seed(0)
@@ -221,7 +229,7 @@ def test_bayes_predictive_is_a_normalised_mixture_between_prior_and_known_theta(
         cfg.seed = seed
         ep = generate_gp_batch(cfg, B=1, device="cpu", return_kernel_metadata=True)[0]
         state = torch.get_rng_state()
-        bp = bayes_predictive(cfg.data, ep, 4096, torch.device("cpu"), seed=100 + seed, max_keep=256)
+        bp = theta_bayes_predictive(cfg.data, ep, 4096, torch.device("cpu"), seed=100 + seed, max_keep=256)
         assert torch.equal(state, torch.get_rng_state())
         assert bp.log_weights.exp().sum().item() == pytest.approx(1.0, abs=1e-9)
         assert bp.mu.shape[0] <= 256 and bp.ess >= 1.0
@@ -239,11 +247,11 @@ def test_bayes_predictive_is_a_normalised_mixture_between_prior_and_known_theta(
 
 
 def test_bayes_predictive_with_one_component_is_that_gaussian() -> None:
-    from copula_inter.data.gp_bayes import bayes_predictive
+    from copula_inter.data.gp_bayes import theta_bayes_predictive
 
     cfg = _bayes_cfg()
     ep = generate_gp_batch(cfg, B=1, device="cpu", return_kernel_metadata=True)[0]
-    bp = bayes_predictive(cfg.data, ep, 64, torch.device("cpu"), seed=1, max_keep=1)
+    bp = theta_bayes_predictive(cfg.data, ep, 64, torch.device("cpu"), seed=1, max_keep=1)
     assert bp.mu.shape[0] == 1 and bp.log_weights.item() == pytest.approx(0.0)
     y = torch.randn(5, bp.mu.shape[1], dtype=torch.float64)
     cov = bp.chol[0] @ bp.chol[0].T

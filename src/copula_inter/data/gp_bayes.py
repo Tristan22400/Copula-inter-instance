@@ -35,7 +35,7 @@ from copula_inter.data.scm_prior import is_scm_episode
 
 
 @dataclass
-class BayesPredictive:
+class ThetaBayesPredictive:
     """A weighted Gaussian mixture over the retained prior draws (raw y scale, float64)."""
 
     log_weights: Tensor  # (K,) normalised over the retained draws
@@ -126,7 +126,7 @@ def _draw_conditionals(cfg: DictConfig, ep: dict, B: int, device: torch.device) 
     return log_lik, mu, Sigma
 
 
-def bayes_predictive(
+def theta_bayes_predictive(
     data_cfg: dict | DictConfig,
     ep: dict,
     n_draws: int,
@@ -134,7 +134,7 @@ def bayes_predictive(
     seed: int,
     max_keep: int = 4096,
     chunk: int | None = None,
-) -> BayesPredictive:
+) -> ThetaBayesPredictive:
     """Importance-sample the hyperparameter posterior from the generator's prior (see the module doc).
 
     The mixture keeps max_keep components by priority sampling (Duffield, Lund & Thorup 2007):
@@ -147,7 +147,9 @@ def bayes_predictive(
     if is_scm_episode(ep):
         # The SCM mechanism g is not a draw from the mean bank this sampler marginalises over,
         # so the importance sampler has no prior over the episode's mean.
-        raise NotImplementedError("bayes_predictive: SCM + GP residual episodes have no hyperparameter-prior reference")
+        raise NotImplementedError(
+            "theta_bayes_predictive: SCM + GP residual episodes have no hyperparameter-prior reference"
+        )
     data = OmegaConf.to_container(data_cfg, resolve=False) if OmegaConf.is_config(data_cfg) else dict(data_cfg)
     cfg = OmegaConf.create({"data": data})
     P = int(ep["x_kernel_train"].shape[0])
@@ -184,7 +186,7 @@ def bayes_predictive(
     ll = torch.cat(all_ll)
     finite = ll.isfinite()
     if not bool(finite.any()):
-        raise RuntimeError("bayes_predictive: no prior draw has a finite context likelihood")
+        raise RuntimeError("theta_bayes_predictive: no prior draw has a finite context likelihood")
     log_norm = torch.logsumexp(ll[finite], 0)
     ess = float(1.0 / (ll[finite] - log_norm).exp().pow(2).sum())
     kept = keep_ll.isfinite()
@@ -205,7 +207,7 @@ def bayes_predictive(
         evals, evecs = torch.linalg.eigh(keep_S[~good])
         repaired = evecs @ torch.diag_embed(evals.clamp(min=1e-9)) @ evecs.mT
         chol[~good] = torch.linalg.cholesky(0.5 * (repaired + repaired.mT))
-    return BayesPredictive(
+    return ThetaBayesPredictive(
         log_weights=log_w - torch.logsumexp(log_w, 0),
         mu=keep_mu,
         chol=chol,
