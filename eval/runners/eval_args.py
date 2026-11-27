@@ -180,7 +180,9 @@ class RealSpec:
 class AutoregressiveSpec:
     """The chain-rule row: the same marginal revealing test points one at a time (eval/baselines/autoregressive.py)."""
 
-    enabled: bool = True
+    # Off by default: the chain costs N TabICL passes per episode and gives the same row for every
+    # copula checkpoint (it uses the marginal only). Turn it on for one run per marginal.
+    enabled: bool = False
     # "random": seeded per-episode permutation; "natural": grid order (a best case).
     order: str = "random"
     # "teacher_forcing" appends the true y (a joint density of y_test); "sample" appends a draw,

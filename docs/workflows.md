@@ -340,8 +340,8 @@ table compares correlations on a shared `z_test`.
 - `oracle`: the exact-GP LOO, an idealized upper bound;
 - `tabpfn35_fast` / `kumo_small`: score against the marginal a run was trained
   with. Its weights default to the checkpoint's own `data.z_train_marginal_ckpt`
-  (override with `marginal.backend_ckpt=<path>`). Also pass
-  `autoregressive.enabled=false`.
+  (override with `marginal.backend_ckpt=<path>`). Leave the autoregressive row
+  off (the default): it needs the TabICL marginal.
 
 `output.dump_episodes=scores.json` saves per-episode scores, and
 `python -m eval.results scores.json` re-renders the totals later without loading
@@ -691,7 +691,7 @@ python -m eval.runners.ctr23_full_eval marginal=tabpfn35_fast data_id=44957 \
 
 ### The autoregressive row
 
-This row is on by default for the TabICL marginal. It uses the same marginal
+This row is off by default (`autoregressive.enabled=true`; TabICL marginal only). It uses the same marginal
 with no copula head, revealing the query points one at a time so that each
 prediction conditions on the ones already revealed:
 
@@ -707,7 +707,7 @@ copula head has to beat:
 
 | Override | Effect |
 |---|---|
-| `autoregressive.enabled=false` | Turn the row off |
+| `autoregressive.enabled=true` | Turn the row on (off by default: it only depends on the marginal, so run it once per marginal, not per checkpoint) |
 | `autoregressive.order=natural` | Reveal in grid order instead of a seeded per-episode permutation. An ICL model is not a coherent joint, so the total depends on the order; `natural` gives nearly every step a just-revealed neighbour and reads as a best case |
 | `autoregressive.conditioning=sample` | Append a draw instead of the true y (ancestral sampling). The number is then **not** a density of `y_test` and not comparable to the other rows; the table prints a warning |
 | `autoregressive.max_context=K` | Cap the chain's context. The episode's own P rows are always kept, and the oldest revealed rows are dropped first |
