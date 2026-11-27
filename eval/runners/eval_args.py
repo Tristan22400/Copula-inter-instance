@@ -212,6 +212,9 @@ class BaselineSpec:
     # PerEpisodeTransformer steps and early-stopping patience.
     n_steps_per_ep: int = 5000
     patience_per_ep: int = 500
+    # PerEpisodeTransformer rank; null follows the evaluated copula head's rank (the behaviour before
+    # 2026-11-27). Fix it to share one baseline cache across copula models of different ranks.
+    per_ep_rank: int | None = None
     # GP-MLE kernels that select their fit on a held-out 20% split: "ard", "always" or "never".
     gp_val_select: str = "ard"
     # What the GP-MLE, DKL and zero-mean GP rows predict at the queries: "posterior" (conditioned

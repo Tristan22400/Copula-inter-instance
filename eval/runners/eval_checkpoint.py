@@ -49,8 +49,6 @@ if TYPE_CHECKING:
     from omegaconf import DictConfig
 
 from copula_inter.artifacts import artifact_identity, atomic_json_save
-from copula_inter.backend_registry import GENERIC_MARGINAL_BACKENDS
-from copula_inter.checkpoint_registry import DEFAULT_MARGINAL_FAMILY, resolve_marginal_checkpoint
 from copula_inter.config_path import config_dict
 from copula_inter.rng import resolve_device, seed_everything
 from eval.baselines.classical import (
@@ -126,7 +124,6 @@ def _baseline_cache_fingerprint(
     oracle_mode: str,
     era5_geometry: dict | None,
     tabicl_pit_k_folds: int,
-    tabicl_ckpt: str | None,
     real_fp: dict | None = None,
 ) -> dict:
     """Baseline-cache fingerprint: everything besides the episode index that the cached fits depend on.
@@ -163,26 +160,14 @@ def _baseline_cache_fingerprint(
             marginal=spec.marginal.z_train_source,
             **era5_geometry,
         )
-        # The cached z-space baseline NLLs are scored against this marginal's PIT z_test, so which
-        # TabICL checkpoint (and precision) produced it is part of the identity. Pre-refactor caches
-        # were all written with the default marginal under AMP; that case keeps the old key set.
-        if spec.marginal.z_train_source in GENERIC_MARGINAL_BACKENDS and tabicl_ckpt is not None:
-            fingerprint["era5"]["pit_marginal_identity"] = {"ckpt": artifact_identity(tabicl_ckpt)}
-        elif spec.marginal.z_train_source == "tabicl" and tabicl_ckpt is not None:
-            legacy = tabicl_ckpt == resolve_marginal_checkpoint(DEFAULT_MARGINAL_FAMILY) and spec.marginal.tabicl_amp
-            if not legacy:
-                fingerprint["era5"]["pit_marginal_identity"] = {
-                    "ckpt": artifact_identity(tabicl_ckpt),
-                    "amp": bool(spec.marginal.tabicl_amp),
-                }
+        # The fits and their Y-space NLLs see only the raw targets; the z-space NLLs, which depend on
+        # the PIT marginal's z_test, are rescored from the cached correlations on every run
+        # (episode_scoring._episode_baselines). So the PIT marginal and its folds are not recorded.
+        for key in ("pit_k_folds", "pit_marginal"):
+            fingerprint["era5"].pop(key, None)
     if real_fp is not None:
-        # Real data has no legacy caches: the PIT marginal's identity is always recorded.
-        fingerprint["real"] = dict(real_fp)
-        if spec.marginal.z_train_source == "tabicl" and tabicl_ckpt is not None:
-            fingerprint["real"]["pit_marginal_identity"] = {
-                "ckpt": artifact_identity(tabicl_ckpt),
-                "amp": bool(spec.marginal.tabicl_amp),
-            }
+        # As for ERA5, the PIT marginal only enters the z-space NLLs, which are rescored live.
+        fingerprint["real"] = {k: v for k, v in real_fp.items() if k not in ("pit_k_folds", "pit_marginal")}
     return fingerprint
 
 
@@ -321,6 +306,8 @@ def run_evaluation(spec: EvalSpec) -> None:
         _load_models(spec=spec, cfg=cfg, device=device)
     )
     print(f"z_train source (ICL conditioning input): {spec.marginal.z_train_source}")
+    # The per-episode transformer baseline's rank: fixed, or the copula head's when unset.
+    per_ep_rank = spec.baselines.per_ep_rank if spec.baselines.per_ep_rank is not None else icl_rank
 
     # What the fitted GP baselines predict at the queries ("posterior": conditioned on the context).
     # Independent of data.oracle_mode, which only names the generator's stored R_star.
@@ -380,11 +367,10 @@ def run_evaluation(spec: EvalSpec) -> None:
         cfg,
         live_generate=live_generate,
         dataset_dir=dataset_dir,
-        icl_rank=icl_rank,
+        icl_rank=per_ep_rank,
         oracle_mode=oracle_mode,
         era5_geometry=era5_geometry if era5 else None,
         tabicl_pit_k_folds=tabicl_pit_k_folds,
-        tabicl_ckpt=tabicl_ckpt,
         real_fp=real_fp,
     )
     cache_entries = load_baseline_cache(baseline_cache, fingerprint) if baseline_cache is not None else {}
@@ -418,8 +404,9 @@ def run_evaluation(spec: EvalSpec) -> None:
         tabicl_pit_k_folds=tabicl_pit_k_folds,
         oracle_mode=oracle_mode,
         prior_cfg=prior_cfg,
+        head_rank=icl_rank,
         fit_kwargs=dict(
-            icl_rank=icl_rank,
+            icl_rank=per_ep_rank,
             n_steps_mle=spec.baselines.n_steps_mle,
             lr_mle=spec.baselines.lr_mle,
             n_steps_dkl=spec.baselines.n_steps_dkl,

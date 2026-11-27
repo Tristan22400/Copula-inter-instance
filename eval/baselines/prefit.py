@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import multiprocessing as mp
 import time
 import zlib
@@ -263,6 +264,20 @@ def targets_match(stored: dict[str, np.ndarray], ep: dict, tol: float = _TARGET_
         return False
     scale = max(1.0, float(np.std(new["y_train"])))
     return all(float(np.max(np.abs(stored[k] - new[k]), initial=0.0)) <= tol * scale for k in new)
+
+
+def rescore_cached_nlls(nlls: dict[str, float], R_dict: dict[str, Tensor], z_test: Tensor) -> dict[str, float]:
+    """A cached entry's z-space NLLs rescored against this run's shared z_test.
+
+    Every cached copula NLL is corr_nll_single(R_dict[k], z_test) at fit time, but on real data
+    z_test is the PIT marginal's, which may differ from the run that wrote the cache. Rescoring
+    from the stored correlations keeps the cache independent of the marginal. Failed fits (nan,
+    stored with an identity R) stay nan.
+    """
+    return {
+        k: (corr_nll_single(R_dict[k].to(z_test.dtype), z_test) if k in R_dict and math.isfinite(v) else v)
+        for k, v in nlls.items()
+    }
 
 
 def _valid_cached_entry(

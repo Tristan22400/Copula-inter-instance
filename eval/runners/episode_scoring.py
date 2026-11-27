@@ -25,6 +25,7 @@ from eval.baselines.prefit import (
     _valid_cached_entry,
     episode_digest,
     episode_targets,
+    rescore_cached_nlls,
 )
 from eval.runners.eval_inputs import _PlannedEpisode
 from eval.runners.eval_tables import (
@@ -311,6 +312,8 @@ class _EvalContext:
     tabicl_pit_k_folds: int
     oracle_mode: str
     prior_cfg: dict
+    # The evaluated copula head's rank (fit_kwargs["icl_rank"] is the per-episode baseline's).
+    head_rank: int
     fit_kwargs: dict[str, Any]
     # Baseline cache path, or None when caching is off.
     baseline_cache: str | None
@@ -363,7 +366,8 @@ def _episode_baselines(
     """The episode's baseline results: from its prefit entry, or fitted here and cached."""
     device, baseline_device = ctx.device, ctx.baseline_device
     if entry is not None:
-        return entry["nlls"], {k: v.to(device) for k, v in entry["R_dict"].items()}, entry["y_nlls"]
+        R_cached = {k: v.to(device) for k, v in entry["R_dict"].items()}
+        return rescore_cached_nlls(entry["nlls"], R_cached, ep["z_test"].to(device)), R_cached, entry["y_nlls"]
     # Serial fitting (one worker or a GPU baseline device): results moved to the
     # evaluation device; RNG saved/restored and one BLAS thread, matching the pool.
     with _snapshot_rng_and_threads(cpu_threads=1 if baseline_device.type == "cpu" else None):
@@ -608,7 +612,7 @@ def _attainable_rows(
         ) - N * torch.log(y_std.double())
         log_joint = torch.distributions.MultivariateNormal(mu, covariance_matrix=Sigma).log_prob(y_draws)
 
-    head_rank = int(ctx.fit_kwargs["icl_rank"])
+    head_rank = int(ctx.head_rank)
     parametrization = getattr(ctx.icl_model, "correlation_parametrization", "covnorm")
     R_full = attainable_correlation(M, None, max_iter=att.max_iter)
     C_true = M - torch.outer(m_true, m_true)
