@@ -143,13 +143,13 @@ def test_overlay_of_a_regrown_shard_is_refused(tmp_path: Path, monkeypatch: pyte
     for s in range(2):
         (source / f"shard_{s:06d}.count.json").write_text(json.dumps({"count": 2}))
     torch.save({"n_total": 4, "shard_size": 2, "manifest_digest": "abc"}, source / "meta.pt")
-    overlay = _write_overlay(tmp_path, source, n_shards=2, shard_size=2, digest="abc")
+    overlay = _write_overlay(source, n_shards=2, shard_size=2, digest="abc")
     (overlay / "shard_000000.count.json").write_text(json.dumps({"count": 2}))
     (overlay / "shard_000001.count.json").write_text(json.dumps({"count": 1}))
     with pytest.raises(ValueError, match="has 1 episodes but its table shard has 2"):
-        CopulaDataset(episode_dir=str(source), pit_overlay_dir=str(overlay))
+        CopulaDataset(episode_dir=str(source), pit_overlay="stub")
     (overlay / "shard_000001.count.json").write_text(json.dumps({"count": 2}))
-    assert len(CopulaDataset(episode_dir=str(source), pit_overlay_dir=str(overlay))) == 4
+    assert len(CopulaDataset(episode_dir=str(source), pit_overlay="stub")) == 4
 
 
 def test_manifest_identity_ignores_the_repit_source() -> None:
