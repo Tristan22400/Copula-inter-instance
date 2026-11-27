@@ -207,6 +207,19 @@ Generation writes a manifest. It refuses to resume into a directory created with
 different settings or different marginal checkpoint bytes, so use a fresh
 directory for a different dataset.
 
+A dataset is append-only. `data.n_tasks` is a target and not part of the
+manifest, because shard $i$ depends only on the settings and on $i$ (its seed
+is `seed + i`). To grow a dataset, rerun the same command with a larger
+`data.n_tasks` and `data.resume=true`. Existing shards are kept as they are. A
+partial final shard from the smaller target is regenerated with a full
+`shard_size`. `meta.pt` exposes the contiguous prefix of full shards, so new
+shards become visible to training once every shard before them exists.
+
+To extend a PIT overlay (`copula_inter.repit_dataset`), rerun it over the grown
+dataset. It re-PITs the new shards and the regenerated final shard, and keeps
+the rest. `CopulaDataset` refuses an overlay shard whose episode count differs
+from its table shard's.
+
 ## 2. Train the copula model
 
 ```bash

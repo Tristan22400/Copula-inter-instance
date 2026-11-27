@@ -102,6 +102,38 @@ def test_overlay_meta_refuses_a_second_marginal(tmp_path: Path) -> None:
         repit._ensure_overlay_meta(str(tmp_path), {**spec, "z_train_source": "tabpfn35_fast"})
 
 
+def test_overlay_meta_accepts_a_legacy_n_tasks(tmp_path: Path) -> None:
+    """Overlays written before datasets became append-only record n_tasks; they keep growing."""
+    spec = {"source_digest": "abc", "shard_size": 2, "z_train_source": "kumo_small"}
+    (tmp_path / PIT_OVERLAY_META).write_text(json.dumps({**spec, "n_tasks": 3}))
+    repit._ensure_overlay_meta(str(tmp_path), spec)
+    assert json.loads((tmp_path / PIT_OVERLAY_META).read_text())["n_tasks"] == 3
+    with pytest.raises(ValueError, match="another re-PIT"):
+        repit._ensure_overlay_meta(str(tmp_path), {**spec, "z_train_source": "tabpfn35_fast"})
+
+
+def test_overlay_covers_the_source_shards_on_disk(tmp_path: Path) -> None:
+    for name in ("shard_000000.pt", "shard_000004.pt", "shard_000004.count.json", "meta.pt", "shard_x.pt"):
+        (tmp_path / name).write_bytes(b"")
+    assert repit._source_shard_end(str(tmp_path)) == 5
+
+
+def test_overlay_of_a_regrown_shard_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Growing regenerates the partial final shard full; its old overlay shard is stale."""
+    monkeypatch.setattr(repit, "marginal_pit_tables", _fake_pit)
+    source = _write_dataset(tmp_path, n_shards=2, shard_size=2, digest="abc")
+    for s in range(2):
+        (source / f"shard_{s:06d}.count.json").write_text(json.dumps({"count": 2}))
+    torch.save({"n_total": 4, "shard_size": 2, "manifest_digest": "abc"}, source / "meta.pt")
+    overlay = _write_overlay(tmp_path, source, n_shards=2, shard_size=2, digest="abc")
+    (overlay / "shard_000000.count.json").write_text(json.dumps({"count": 2}))
+    (overlay / "shard_000001.count.json").write_text(json.dumps({"count": 1}))
+    with pytest.raises(ValueError, match="has 1 episodes but its table shard has 2"):
+        CopulaDataset(episode_dir=str(source), pit_overlay_dir=str(overlay))
+    (overlay / "shard_000001.count.json").write_text(json.dumps({"count": 2}))
+    assert len(CopulaDataset(episode_dir=str(source), pit_overlay_dir=str(overlay))) == 4
+
+
 def test_manifest_identity_ignores_the_repit_source() -> None:
     from omegaconf import OmegaConf
 

@@ -6,6 +6,11 @@ log_pdf_test, R_star, mu_star, sigma_star, n_train, n_test. R_prior and
 Sigma_star are not stored; CopulaDataset reconstructs them. meta.pt holds
 {"n_total", "shard_size"} for the contiguous prefix of finished shards.
 
+The dataset is append-only: shard i depends only on the generation settings and i
+(seed + i), so data.n_tasks is a target, not part of the manifest identity. Rerunning
+into the same directory with a larger n_tasks appends shards (and regenerates a
+partial final shard full); the existing shards are reused unchanged.
+
 Usage:
     python -m copula_inter.generate_pit_dataset data.n_tasks=5000
     python -m copula_inter.generate_pit_dataset data.n_tasks=5000000 data.shard_size=512
@@ -237,41 +242,36 @@ def _shard_is_resumable(out_path: str, expected_count: int) -> bool:
             raise
         print(f"  [resume] {out_path} has a stale sidecar; regenerating it")
         return False
-    if count != expected_count:
-        raise ValueError(f"cannot resume {out_path}: expected {expected_count} episodes, found {count}")
+    if count < expected_count:
+        # The partial final shard of a smaller n_tasks: shard content depends only on its index,
+        # so growing the dataset regenerates it full (an atomic replace).
+        print(f"  [resume] {out_path} has {count} of {expected_count} episodes; regenerating it")
+        return False
     return True
 
 
-def _scan_meta_total(pit_dir: str, n_tasks: int, n_shards: int, shard_size: int, manifest_digest: str) -> int:
+def _scan_meta_total(pit_dir: str, shard_size: int, manifest_digest: str) -> int:
     """Episode count of the contiguous prefix of finished shards, written to meta.pt.
 
     Resumes from the full shards the current meta.pt already published (shards are never
-    removed during generation), so each refresh reads only the new sidecars.
+    removed during generation), so each refresh reads only the new sidecars. The prefix may
+    extend past this run's n_tasks: the dataset is append-only and meta.pt covers all of it.
     """
     start = 0
     meta_path = os.path.join(pit_dir, "meta.pt")
     if os.path.isfile(meta_path):
         meta = torch.load(meta_path, map_location="cpu", weights_only=True)
         if meta.get("manifest_digest") == manifest_digest and meta.get("shard_size") == shard_size:
-            start = min(int(meta["n_total"]) // shard_size, n_shards)
-    counts = contiguous_shard_counts(pit_dir, n_shards, shard_size, start=start)
-    total = start * shard_size + sum(counts)
-    if start + len(counts) == n_shards and total != n_tasks:
-        raise ValueError("final shard count does not match requested n_tasks")
-    return total
+            start = int(meta["n_total"]) // shard_size
+    return start * shard_size + sum(contiguous_shard_counts(pit_dir, shard_size, start=start))
 
 
-def _refresh_meta(pit_dir: str, n_tasks: int, n_shards: int, shard_size: int, digest: str) -> None:
+def _refresh_meta(pit_dir: str, shard_size: int, digest: str) -> None:
     # Scan and publish under one lock so a newer count is never overwritten by an older one.
     with open(os.path.join(pit_dir, "meta.lock"), "a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            _write_meta(
-                pit_dir,
-                _scan_meta_total(pit_dir, n_tasks, n_shards, shard_size, digest),
-                shard_size,
-                digest,
-            )
+            _write_meta(pit_dir, _scan_meta_total(pit_dir, shard_size, digest), shard_size, digest)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
@@ -338,15 +338,8 @@ def main(cfg: DictConfig) -> None:
         )
         marginal_regressor = make_regressor(marginal_backend, device=device, ckpt=ckpt)
 
+    # data.n_tasks is a target: a rerun with a larger one appends shards to the same dataset.
     manifest = ensure_manifest(pit_dir, generation_spec(cfg, ckpt))
-    for name in os.listdir(pit_dir):
-        if name.startswith("shard_") and name.endswith(".pt"):
-            try:
-                index = int(name[6:-3])
-            except ValueError:
-                continue
-            if index < 0 or index >= n_shards:
-                raise ValueError(f"out-of-range shard in {pit_dir}: {name}")
 
     worker_shard_idxs = range(worker_id, n_shards, num_workers)
     n_tasks_this_worker = sum(min(B, n_tasks - i * B) for i in worker_shard_idxs)
@@ -360,7 +353,7 @@ def main(cfg: DictConfig) -> None:
     )
 
     # Initialize meta.pt from the shards already on disk.
-    _refresh_meta(pit_dir, n_tasks, n_shards, B, manifest["digest"])
+    _refresh_meta(pit_dir, B, manifest["digest"])
 
     with tqdm(total=n_tasks_this_worker, desc=f"episodes[w{worker_id}]", unit="ep") as pbar:
         for shard_idx in worker_shard_idxs:
@@ -415,7 +408,7 @@ def main(cfg: DictConfig) -> None:
 
             pbar.update(n_this)
             # Update meta.pt after the shard is written, from a disk scan.
-            _refresh_meta(pit_dir, n_tasks, n_shards, B, manifest["digest"])
+            _refresh_meta(pit_dir, B, manifest["digest"])
 
             # Periodically release cached CUDA blocks (gc.collect() first) so fragmentation
             # doesn't shrink the free memory _max_batch_for_context sees.

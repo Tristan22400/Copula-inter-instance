@@ -146,11 +146,51 @@ def test_meta_exposes_only_completed_contiguous_shards(tmp_path: Path) -> None:
     manifest = ensure_manifest(tmp_path, {"seed": 7})
     _save_shard_atomic([_episode(), _episode()], str(tmp_path / "shard_000000.pt"))
     torch.save([_episode(), _episode()], tmp_path / "shard_000001.pt")  # crash before sidecar
-    _refresh_meta(str(tmp_path), 4, 2, 2, manifest["digest"])
+    _refresh_meta(str(tmp_path), 2, manifest["digest"])
     assert len(CopulaDataset(episode_dir=str(tmp_path))) == 2
     _save_shard_atomic([_episode(), _episode()], str(tmp_path / "shard_000001.pt"))
-    _refresh_meta(str(tmp_path), 4, 2, 2, manifest["digest"])
+    _refresh_meta(str(tmp_path), 2, manifest["digest"])
     assert len(CopulaDataset(episode_dir=str(tmp_path))) == 4
+
+
+def test_manifest_ignores_n_tasks_and_accepts_a_legacy_manifest(tmp_path: Path) -> None:
+    """n_tasks is a growth target: a larger one resumes the same dataset, even one whose
+    manifest was written while n_tasks was part of the identity (its digest is kept)."""
+    cfg = OmegaConf.create({"seed": 7, "data": {"n_tasks": 4, "shard_size": 2, "z_train_source": "analytic"}})
+    spec = generation_spec(cfg, None)
+    cfg.data.n_tasks = 400
+    assert generation_spec(cfg, None) == spec
+    assert "n_tasks" not in spec["data"]
+
+    legacy_spec = {**spec, "data": {**spec["data"], "n_tasks": 4}}
+    legacy = {"schema": 1, "spec": legacy_spec, "digest": "legacy digest"}
+    (tmp_path / "manifest.json").write_text(json.dumps(legacy))
+    assert ensure_manifest(tmp_path, spec) == legacy
+    cfg.seed = 8
+    with pytest.raises(ValueError, match="identity mismatch"):
+        ensure_manifest(tmp_path, generation_spec(cfg, None))
+
+
+def test_growing_regenerates_the_partial_final_shard(tmp_path: Path) -> None:
+    """meta.pt stops at a partial shard (episode i is in shard i // shard_size); once it is
+    regenerated full, the shards appended after it join the prefix."""
+    manifest = ensure_manifest(tmp_path, {"seed": 7})
+    _save_shard_atomic([_episode(), _episode()], str(tmp_path / "shard_000000.pt"))
+    _save_shard_atomic([_episode()], str(tmp_path / "shard_000001.pt"))  # n_tasks=3
+    _refresh_meta(str(tmp_path), 2, manifest["digest"])
+    assert len(CopulaDataset(episode_dir=str(tmp_path))) == 3
+
+    # Grow to n_tasks=6: a worker appends shard 2 before shard 1 is regenerated.
+    _save_shard_atomic([_episode(), _episode()], str(tmp_path / "shard_000002.pt"))
+    _refresh_meta(str(tmp_path), 2, manifest["digest"])
+    assert len(CopulaDataset(episode_dir=str(tmp_path))) == 3
+    assert not _shard_is_resumable(str(tmp_path / "shard_000001.pt"), 2)
+    assert _shard_is_resumable(str(tmp_path / "shard_000000.pt"), 2)
+    _save_shard_atomic([_episode(), _episode()], str(tmp_path / "shard_000001.pt"))
+    _refresh_meta(str(tmp_path), 2, manifest["digest"])
+    assert len(CopulaDataset(episode_dir=str(tmp_path))) == 6
+    # A smaller target never truncates: full shards stay done.
+    assert _shard_is_resumable(str(tmp_path / "shard_000002.pt"), 1)
 
 
 def test_resume_regenerates_shard_with_stale_sidecar(tmp_path: Path) -> None:

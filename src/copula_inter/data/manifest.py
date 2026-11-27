@@ -27,6 +27,10 @@ def generation_spec(cfg: DictConfig, marginal_checkpoint: str | None) -> dict:
     # generate_chunk_size only sets how many episodes share one GPU call (memory), not the prior.
     for output_key in ("resume", "dataset_dir", "pit_dir", "generate_chunk_size"):
         data.pop(output_key, None)
+    # n_tasks is a target, not an identity: shard i depends only on (spec, i) (seed + i), so a
+    # dataset grows by rerunning with a larger n_tasks (ensure_manifest accepts the manifests
+    # written while n_tasks was part of the spec).
+    data.pop("n_tasks", None)
     # A disabled SCM residual prior changes no byte, so it stays out of the identity: datasets
     # generated before the key existed keep their digest, and enabling it changes the digest.
     # store_r_star=true (the default) is the historical format, so it stays out too.
@@ -74,8 +78,21 @@ def _stat_token(path: Path) -> str:
     return f"stat:{st['size']}:{st['mtime_ns']}:{st['ctime_ns']}:{st['inode']}"
 
 
+def _matches_without_n_tasks(existing: dict, spec: dict) -> bool:
+    """Whether a manifest written while data.n_tasks was part of the spec has this spec otherwise."""
+    old = existing.get("spec")
+    if existing.get("schema") != SCHEMA or not isinstance(old, dict) or not isinstance(old.get("data"), dict):
+        return False
+    data = {key: value for key, value in old["data"].items() if key != "n_tasks"}
+    return {**old, "data": data} == spec
+
+
 def ensure_manifest(directory: str | os.PathLike[str], spec: dict) -> dict:
-    """Create once across workers; refuse to reinterpret existing shards."""
+    """Create once across workers; refuse to reinterpret existing shards.
+
+    A manifest that differs only by data.n_tasks (written before n_tasks left the identity) is
+    returned unchanged, so its digest -- recorded in meta.pt and in PIT overlays -- stays valid.
+    """
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=True)
     path = root / "manifest.json"
@@ -96,6 +113,8 @@ def ensure_manifest(directory: str | os.PathLike[str], spec: dict) -> dict:
     with path.open(encoding="utf-8") as source:
         existing = json.load(source)
     if existing != candidate:
+        if _matches_without_n_tasks(existing, spec):
+            return existing
         raise ValueError(
             f"dataset identity mismatch in {root}: existing={existing.get('digest')}, "
             f"requested={candidate['digest']}. Use a new directory."
@@ -128,13 +147,16 @@ def verified_shard_digest(
     return count, digest
 
 
-def contiguous_shard_counts(
-    directory: str | os.PathLike[str], n_shards: int, shard_size: int, start: int = 0
-) -> list[int]:
-    """Episode counts of the finished shards from index start up to the first gap."""
+def contiguous_shard_counts(directory: str | os.PathLike[str], shard_size: int, start: int = 0) -> list[int]:
+    """Episode counts of the finished shards from index start up to the first gap.
+
+    Episode i lives in shard i // shard_size, so a partial shard (fewer than shard_size
+    episodes) ends the prefix too: shards after it are left out until it is regenerated full.
+    """
     root = Path(directory)
     counts = []
-    for idx in range(start, n_shards):
+    idx = start
+    while True:
         shard = root / f"shard_{idx:06d}.pt"
         sidecar = shard_count_path(shard)
         if not shard.is_file() or not sidecar.is_file():
@@ -143,9 +165,10 @@ def contiguous_shard_counts(
             count = json.load(source)["count"]
         if not isinstance(count, int) or count <= 0 or count > shard_size:
             raise ValueError(f"invalid episode count for {shard}: {count!r}")
-        if count != shard_size and idx != n_shards - 1:
-            raise ValueError(f"non-final shard {shard} has {count} episodes; expected {shard_size}")
         counts.append(count)
+        if count != shard_size:
+            break
+        idx += 1
     return counts
 
 

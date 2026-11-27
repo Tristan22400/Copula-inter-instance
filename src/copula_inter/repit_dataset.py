@@ -54,14 +54,17 @@ __all__ = ["main", "overlay_spec", "repit_shard"]
 
 
 def overlay_spec(cfg: DictConfig, source_dir: str, ckpt: str | None) -> dict[str, Any]:
-    """overlay.json of a re-PIT of source_dir: its manifest digest, shard layout and the marginal."""
+    """overlay.json of a re-PIT of source_dir: its manifest digest, shard size and the marginal.
+
+    The source's episode count stays out: an append-only dataset grows, and its overlay grows
+    with it (rerun to re-PIT the new shards).
+    """
     with open(os.path.join(source_dir, "manifest.json"), encoding="utf-8") as source:
         manifest = json.load(source)
     data = manifest["spec"]["data"]
     return {
         "source_dir": os.path.normpath(source_dir),
         "source_digest": manifest["digest"],
-        "n_tasks": int(data["n_tasks"]),
         "shard_size": int(data["shard_size"]),
         "z_train_source": z_train_source_of(cfg),
         "marginal_ckpt": None if ckpt is None else str(ckpt),
@@ -93,7 +96,8 @@ def _ensure_overlay_meta(out_dir: str, spec: dict[str, Any]) -> None:
             if os.path.isfile(path):
                 with open(path, encoding="utf-8") as source:
                     existing = json.load(source)
-                if existing != spec:
+                # Overlays written before the dataset became append-only also record n_tasks.
+                if {key: value for key, value in existing.items() if key != "n_tasks"} != spec:
                     raise ValueError(f"{path} describes another re-PIT: {existing} != {spec}")
             else:
                 atomic_json_save(spec, path)
@@ -163,6 +167,15 @@ def repit_shard(
     return [entry for entry in out if entry is not None]
 
 
+def _source_shard_end(source_dir: str) -> int:
+    """One past the highest shard index in source_dir (the source dataset may still be growing)."""
+    end = 0
+    for name in os.listdir(source_dir):
+        if name.startswith("shard_") and name.endswith(".pt") and name[6:-3].isdigit():
+            end = max(end, int(name[6:-3]) + 1)
+    return end
+
+
 def _overlay_is_done(out_path: str, expected: int) -> bool:
     sidecar = shard_count_path(out_path)
     if not (os.path.isfile(out_path) and sidecar.is_file()):
@@ -219,7 +232,7 @@ def main(cfg: DictConfig) -> None:
 
     spec = overlay_spec(cfg, source_dir, None if ckpt is None else str(ckpt))
     _ensure_overlay_meta(out_dir, spec)
-    n_shards = (spec["n_tasks"] + spec["shard_size"] - 1) // spec["shard_size"]
+    n_shards = _source_shard_end(source_dir)
     # data.repit_max_shards: re-PIT only the first shards (the subset a training.max_shards run reads).
     max_shards = cfg.data.get("repit_max_shards", None)
     if max_shards is not None:

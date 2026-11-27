@@ -112,6 +112,8 @@ class CopulaDataset(Dataset):
             self._init_individual(indiv_files)
 
     _overlay_files: Optional[List[str]] = None
+    # Episodes per shard from the count sidecars (manifest datasets only).
+    _shard_counts: Optional[List[int]] = None
 
     def _keep_first_shards(self, max_shards: int) -> None:
         """Restrict the dataset to its first max_shards shards (a fixed subset, e.g. one pass in a short run)."""
@@ -119,6 +121,8 @@ class CopulaDataset(Dataset):
             raise ValueError(f"max_shards={max_shards} must be at least 1")
         if max_shards < len(self._shard_files):
             self._shard_files = self._shard_files[:max_shards]
+            if self._shard_counts is not None:
+                self._shard_counts = self._shard_counts[:max_shards]
             self._n_total = max_shards * self._shard_size
 
     def _init_overlay(self, overlay_dir: str) -> None:
@@ -141,6 +145,21 @@ class CopulaDataset(Dataset):
             raise ValueError(
                 f"PIT overlay {overlay_dir} lacks {len(missing)} of {len(files)} shards, e.g. {missing[0]}"
             )
+        if self._shard_counts is not None:
+            from copula_inter.data.manifest import shard_count_path
+
+            # A growing dataset regenerates its partial final shard full; its overlay shard must
+            # follow (the tables changed), so an overlay shard of another size is stale.
+            for path, count in zip(files, self._shard_counts):
+                sidecar = shard_count_path(path)
+                if sidecar.is_file():
+                    with sidecar.open(encoding="utf-8") as source:
+                        overlay_count = json.load(source)["count"]
+                    if overlay_count != count:
+                        raise ValueError(
+                            f"PIT overlay shard {path} has {overlay_count} episodes but its table shard has "
+                            f"{count}: rerun copula_inter.repit_dataset to refresh it"
+                        )
         self._overlay_files = files
 
     def _init_individual(self, files: List[str]) -> None:
@@ -184,6 +203,7 @@ class CopulaDataset(Dataset):
                     counts.append(json.load(source)["count"])
             if sum(counts) != self._n_total:
                 raise ValueError(f"shard counts disagree with {meta_path}")
+            self._shard_counts = counts
         self._shard_cache: OrderedDict[str, list] = OrderedDict()
         self._overlay_cache: OrderedDict[str, list] = OrderedDict()
 
