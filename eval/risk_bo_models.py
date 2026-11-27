@@ -106,8 +106,12 @@ class TabPFNRiskSurrogate:
             y_z = ((y - y.mean()) / y.std().clamp_min(1e-8)).cpu().numpy()
             pit = run_context_pit_batched(self.pit, x_t[None], y_z[None], k_folds=self.k_folds, seed=seed)
             z_train = torch.as_tensor(pit[0], device=train.device)
-            u, d = _copula_rows(self.copula, train, z_train, query, self.query_batch)
-            latent = gaussian_paths(base, u, d, seed)
+            prediction = _copula_rows(self.copula, train, z_train, query, self.query_batch)
+            if prediction.U.shape[1] == 1:
+                latent = gaussian_paths(base, prediction.U[0, 0], prediction.D[0, 0], seed)
+            else:
+                generator = torch.Generator(device=base.device).manual_seed(seed + 10_000_019)
+                latent = prediction.sample(base.shape[0], generator, base.unsqueeze(1))[:, 0]
 
         output = []
         audit_chunks = []

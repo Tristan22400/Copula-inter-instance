@@ -8,6 +8,7 @@ inverse().
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -100,6 +101,154 @@ class LowRankCorrelationFactor:
         R_inv = -correction
         R_inv[..., idx, idx] = R_inv[..., idx, idx] + D_inv
         return R_inv
+
+
+def _mixture_log_tail(t: Tensor, means: Tensor, log_weights: Tensor, upper: bool) -> Tensor:
+    """log P(T_i <= t_i), or log P(T_i > t_i) if upper, for T_i ~ sum_k pi_k N(mu_ki, 1).
+
+    t (B, N), means (B, K, N), log_weights (B, K).
+    """
+    x = t.unsqueeze(1) - means
+    return torch.logsumexp(log_weights.unsqueeze(-1) + torch.special.log_ndtr(-x if upper else x), dim=1)
+
+
+def _mixture_log_pdf(t: Tensor, means: Tensor, log_weights: Tensor) -> Tensor:
+    """log g_i(t_i) of the unit-variance marginal mixture, without the -log(2 pi)/2 constant."""
+    x = t.unsqueeze(1) - means
+    return torch.logsumexp(log_weights.unsqueeze(-1) - 0.5 * x.square(), dim=1)
+
+
+def mixture_latent(z: Tensor, means: Tensor, logits: Tensor, iterations: int = 64) -> Tensor:
+    """Latent t with F_i(t_i) = Phi(z_i), where F_i is the marginal CDF of sum_k pi_k N(mu_ki, 1).
+
+    Computed in float64 by bisection in log-tail space (accurate for |z| up to ~35),
+    then one Newton step that carries the implicit gradient
+    dt/dtheta = -(dF_i/dtheta) / g_i(t) to the means and logits. z (B, N) holds
+    standard-normal scores Phi^{-1}(u); means (B, K, N); logits (B, K).
+    """
+    z = z.double()
+    means = means.double()
+    log_weights = logits.double().log_softmax(dim=-1)
+    upper = z > 0
+    # Compare the smaller tail: log F(t) vs log Phi(z) below the median, log(1 - F(t)) vs log Phi(-z) above.
+    target = torch.special.log_ndtr(torch.where(upper, -z, z))
+
+    def gap(t: Tensor, m: Tensor, lw: Tensor) -> Tensor:
+        lower_tail = _mixture_log_tail(t, m, lw, upper=False)
+        upper_tail = _mixture_log_tail(t, m, lw, upper=True)
+        # Increasing in t in both branches.
+        return torch.where(upper, target - upper_tail, lower_tail - target)
+
+    with torch.no_grad():
+        m0, lw0 = means.detach(), log_weights.detach()
+        # Phi(t - max mu) <= F(t) <= Phi(t - min mu) brackets the root in [z + min mu, z + max mu].
+        lo = z + m0.min(dim=1).values
+        hi = z + m0.max(dim=1).values
+        for _ in range(iterations):
+            mid = 0.5 * (lo + hi)
+            below = gap(mid, m0, lw0) < 0
+            lo = torch.where(below, mid, lo)
+            hi = torch.where(below, hi, mid)
+        t0 = 0.5 * (lo + hi)
+        # d gap / dt = g(t) / F(t) below the median, g(t) / (1 - F(t)) above.
+        tail = torch.where(
+            upper, _mixture_log_tail(t0, m0, lw0, upper=True), _mixture_log_tail(t0, m0, lw0, upper=False)
+        )
+        slope = (_mixture_log_pdf(t0, m0, lw0) - 0.5 * math.log(2 * math.pi) - tail).exp()
+    return t0 - gap(t0, means, log_weights) / slope
+
+
+def mixture_normal_scores(t: Tensor, means: Tensor, logits: Tensor) -> Tensor:
+    """Phi^{-1}(F_i(t_i)): the inverse of mixture_latent, computed from the smaller tail."""
+    t, means = t.double(), means.double()
+    log_weights = logits.double().log_softmax(dim=-1)
+    lower_tail = _mixture_log_tail(t, means, log_weights, upper=False)
+    upper_tail = _mixture_log_tail(t, means, log_weights, upper=True)
+    return torch.where(
+        lower_tail < math.log(0.5), torch.special.ndtri(lower_tail.exp()), -torch.special.ndtri(upper_tail.exp())
+    )
+
+
+@dataclass
+class GaussianCopulaMixture:
+    """Normalized factors U (B, K, N, r), D (B, K, N), logits (B, K) and optional means M (B, K, N).
+
+    Component k is N(M_k, R_k) with R_k = U_k U_k^T + diag(D_k) a correlation
+    matrix. Without means every component has N(0, 1) marginals, so latent
+    scores are z = Phi^{-1}(u). With means, the copula is that of the Gaussian
+    mixture: latent t_i = F_i^{-1}(u_i) for the marginal mixture CDF F_i, and
+    c(u) = g(t) / prod_i g_i(t_i).
+    """
+
+    U: Tensor
+    D: Tensor
+    logits: Tensor
+    M: Tensor | None = None
+
+    @property
+    def weights(self) -> Tensor:
+        return self.logits.softmax(dim=-1)
+
+    def select(self, episodes: slice = slice(None), queries: Tensor | slice = slice(None)) -> GaussianCopulaMixture:
+        return GaussianCopulaMixture(
+            self.U[episodes][:, :, queries],
+            self.D[episodes][:, :, queries],
+            self.logits[episodes],
+            None if self.M is None else self.M[episodes][:, :, queries],
+        )
+
+    def component(self, k: int) -> LowRankCorrelationFactor:
+        return LowRankCorrelationFactor(self.U[:, k], self.D[:, k])
+
+    def correlation_summary(self) -> Tensor:
+        """Latent correlation E[R_k] for plots and second-moment diagnostics."""
+        weights = self.weights
+        weighted = self.U * weights.sqrt()[..., None, None]
+        combined = weighted.transpose(1, 2).flatten(start_dim=2)
+        return LowRankCorrelationFactor(combined, (weights.unsqueeze(-1) * self.D).sum(dim=1)).dense()
+
+    def dense(self) -> Tensor:
+        """Weighted correlation summary, as used by training diagnostics."""
+        return self.correlation_summary()
+
+    def sample(
+        self, n_samples: int, generator: torch.Generator | None = None, point_noise: Tensor | None = None
+    ) -> Tensor:
+        """Draw normal scores Phi^{-1}(u) (S, B, N) with one component per trajectory.
+
+        point_noise optionally supplies independent standard normals (S, B, N)
+        for paired Monte Carlo comparisons. Without means the latent draw is
+        already a normal score. With means, the latent draw t ~ N(M_k, R_k) is
+        mapped through the marginal mixture CDF, so callers keep applying Phi.
+        """
+        b, k, n, rank = self.U.shape
+        if n_samples == 0:
+            return self.U.new_empty((0, b, n))
+
+        device, dtype = self.U.device, self.U.dtype
+        if k == 1:
+            choices = None
+        else:
+            choices = torch.multinomial(self.weights, n_samples, replacement=True, generator=generator).T
+        shared = torch.randn(n_samples, b, rank, device=device, dtype=dtype, generator=generator)
+        if point_noise is None:
+            point_noise = torch.randn(n_samples, b, n, device=device, dtype=dtype, generator=generator)
+        if choices is None:
+            # One component: a constant mean shift does not change the copula.
+            return torch.einsum("sbr,bnr->sbn", shared, self.U[:, 0]) + self.D[:, 0].sqrt() * point_noise
+
+        latent = torch.einsum("sbr,bknr->sbkn", shared, self.U) + self.D.sqrt() * point_noise.unsqueeze(2)
+        if self.M is not None:
+            latent = latent + self.M
+        latent = latent.gather(2, choices[..., None, None].expand(-1, -1, 1, n)).squeeze(2)
+        if self.M is None:
+            return latent
+        scores = mixture_normal_scores(
+            latent.reshape(n_samples * b, n),
+            self.M.repeat(n_samples, 1, 1),
+            self.logits.repeat(n_samples, 1),
+        )
+        return scores.reshape(n_samples, b, n).to(dtype)
 
 
 def covnorm_correlation(W: Tensor, v: Tensor, eps: float = _EPS) -> LowRankCorrelationFactor:

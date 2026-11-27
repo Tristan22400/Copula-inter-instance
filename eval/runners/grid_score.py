@@ -42,8 +42,9 @@ import torch
 from omegaconf import MISSING
 
 from copula_inter.artifacts import atomic_write
+from copula_inter.copula.correlation import GaussianCopulaMixture
 from copula_inter.copula.loss import y_space_nll
-from copula_inter.copula.model import build_sigma
+from copula_inter.copula.model import build_copula, build_sigma
 from copula_inter.data.dataset import CopulaDataset, collate_fn, has_varying_context_feature
 from copula_inter.data.gp_episodes import subsample_query_rows
 from eval.runners.hydra_cli import hydra_entry
@@ -140,10 +141,21 @@ def score_cell(
         for entries in groups.values():
             group = [ep for _, ep in entries]
             batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in collate_fn(group).items()}
-            Sigma = build_sigma(model(batch), cfg, jitter=jitter, test_mask=batch["test_mask"])
+            prediction = model(batch)
+            Sigma = (
+                build_copula(prediction, jitter, cfg.model.get("correlation_parametrization", "covnorm"))
+                if "mixture_logits" in prediction
+                else build_sigma(prediction, cfg, jitter=jitter, test_mask=batch["test_mask"])
+            )
             for b, (position, ep) in enumerate(entries):
+                episode = slice(b, b + 1)
+                score = (
+                    Sigma.select(episodes=episode)
+                    if isinstance(Sigma, GaussianCopulaMixture)
+                    else Sigma[episode].float()
+                )
                 parts = y_space_nll(
-                    Sigma[b : b + 1].float(),
+                    score,
                     batch["z_test"][b : b + 1].float(),
                     batch["log_pdf_test"][b : b + 1].float(),
                     batch["test_mask"][b : b + 1],

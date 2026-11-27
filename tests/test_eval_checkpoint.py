@@ -553,7 +553,7 @@ def _cache_fp(
     *,
     live_generate: bool = True,
     era5_geometry: dict | None = None,
-    tabicl_ckpt: str | None = None,
+    icl_rank: int = 2,
 ) -> dict:
     from eval.runners.eval_checkpoint import _baseline_cache_fingerprint
 
@@ -562,11 +562,10 @@ def _cache_fp(
         OmegaConf.create({"data": dict(_TINY_DATA_CFG)}),
         live_generate=live_generate,
         dataset_dir=None,
-        icl_rank=2,
+        icl_rank=icl_rank,
         oracle_mode=spec.baselines.gp_predict,  # as run_evaluation passes it
         era5_geometry=era5_geometry,
         tabicl_pit_k_folds=5,
-        tabicl_ckpt=tabicl_ckpt,
     )
 
 
@@ -593,21 +592,34 @@ _ERA5_GEOMETRY = {
 }
 
 
-def test_era5_cache_identity_records_the_pit_marginal(tmp_path: Path) -> None:
-    from copula_inter.checkpoint_registry import DEFAULT_MARGINAL_FAMILY, resolve_marginal_checkpoint
+def test_era5_cache_identity_ignores_the_pit_marginal(tmp_path: Path) -> None:
+    """The cached fits see only the raw targets; z-space NLLs are rescored live, so neither the PIT
+    marginal nor its precision is part of the baseline cache identity."""
 
-    default_ckpt = resolve_marginal_checkpoint(DEFAULT_MARGINAL_FAMILY)
-    other = tmp_path / "other_marginal.pt"
-    other.write_bytes(b"other")
+    def era5_fp(*overrides: str) -> dict:
+        spec = _eval_spec(tmp_path, "era5.enabled=true", *overrides)
+        return _cache_fp(spec, live_generate=False, era5_geometry=_ERA5_GEOMETRY)["era5"]
 
-    def era5_fp(ckpt: str, amp: bool) -> dict:
-        spec = _eval_spec(tmp_path, "era5.enabled=true", f"marginal.tabicl_amp={str(amp).lower()}")
-        return _cache_fp(spec, live_generate=False, era5_geometry=_ERA5_GEOMETRY, tabicl_ckpt=ckpt)["era5"]
+    base = era5_fp()
+    assert "pit_marginal_identity" not in base and "pit_k_folds" not in base and "pit_marginal" not in base
+    assert era5_fp("marginal.tabicl_amp=false") == base
 
-    # The implicit pre-refactor setup (default marginal, AMP on) keeps the old key set.
-    assert "pit_marginal_identity" not in era5_fp(default_ckpt, amp=True)
-    assert era5_fp(default_ckpt, amp=False)["pit_marginal_identity"]["amp"] is False
-    assert era5_fp(str(other), amp=True) != era5_fp(default_ckpt, amp=True)
+
+def test_cached_z_space_nlls_are_rescored_against_the_current_z_test() -> None:
+    from eval.baselines.classical import corr_nll_single
+    from eval.baselines.prefit import rescore_cached_nlls
+
+    R = torch.tensor([[1.0, 0.6], [0.6, 1.0]])
+    z_old, z_new = torch.tensor([0.1, -0.2]), torch.tensor([1.5, -1.0])
+    cached = {"gp": corr_nll_single(R, z_old), "failed": float("nan")}
+    out = rescore_cached_nlls(cached, {"gp": R, "failed": torch.eye(2)}, z_new)
+    assert out["gp"] == pytest.approx(corr_nll_single(R, z_new))
+    assert math.isnan(out["failed"])
+
+
+def test_per_ep_rank_decouples_the_cache_from_the_copula_head(tmp_path: Path) -> None:
+    assert _eval_spec(tmp_path).baselines.per_ep_rank is None  # follows the head, as before
+    assert _eval_spec(tmp_path, "baselines.per_ep_rank=512").baselines.per_ep_rank == 512
 
 
 def test_laplace_off_skips_its_rows_and_reuses_caches_without_them(tiny_episode: dict[str, torch.Tensor]) -> None:

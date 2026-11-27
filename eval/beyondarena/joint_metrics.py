@@ -33,6 +33,9 @@ from typing import Any
 import numpy as np
 import torch
 
+from copula_inter.copula.correlation import GaussianCopulaMixture
+from copula_inter.copula.loss import copula_log_density
+
 __all__ = [
     "anova_icc",
     "block_ids_for",
@@ -227,7 +230,16 @@ def joint_scores(
     else:
         variants["indep"] = {"kind": "indep"}
         variants["exch"] = {"kind": "blockexch", "rho": float(pred["rho_exch"])}
-        if pred.get("U") is not None:
+        if pred.get("mixture_logits") is not None:
+            variants["copula"] = {
+                "kind": "mixture",
+                "prediction": GaussianCopulaMixture(
+                    torch.as_tensor(pred["U"], device=dev).float().unsqueeze(0),
+                    torch.as_tensor(pred["D"], device=dev).float().unsqueeze(0),
+                    torch.as_tensor(pred["mixture_logits"], device=dev).float().unsqueeze(0),
+                ),
+            }
+        elif pred.get("U") is not None:
             variants["copula"] = {
                 "kind": "lowrank",
                 "U": torch.as_tensor(pred["U"], device=dev),
@@ -282,7 +294,9 @@ def joint_scores(
     grid_crps = float(_grid_crps(q, levels, y_t).mean())
     for name, spec in variants.items():
         gen0.manual_seed(seed)  # common random numbers across variants
-        if spec["kind"] == "lowrank":
+        if spec["kind"] == "mixture":
+            Z = spec["prediction"].sample(m, gen0)[:, 0]
+        elif spec["kind"] == "lowrank":
             Z = sample_normal_scores("lowrank", N, m, gen0, dev, U=spec["U"], D=spec["D"])
         elif spec["kind"] == "blockexch":
             Z = sample_normal_scores("blockexch", N, m, gen0, dev, ids=ids, rho=spec["rho"])
@@ -302,7 +316,10 @@ def joint_scores(
             obs = (y_t[a_t] - y_t[b_t]).abs() ** vs_order
             prd = ((Y[:, a_t] - Y[:, b_t]).abs() ** vs_order).mean(0)
             r[f"variogram_{tag}"] = float(((obs - prd) ** 2).mean())
-        if spec["kind"] == "lowrank":
+        if spec["kind"] == "mixture":
+            z_batch = z.unsqueeze(0)
+            logc = float(copula_log_density(spec["prediction"], z_batch, torch.ones_like(z_batch, dtype=torch.bool)))
+        elif spec["kind"] == "lowrank":
             logc = lowrank_copula_logdensity(spec["U"], spec["D"], z)
         elif spec["kind"] == "blockexch":
             logc = _blockexch_logdensity(z, ids, spec["rho"])
@@ -357,7 +374,12 @@ def _mean_within_block_corr(spec: dict[str, Any], ids: torch.Tensor, N: int) -> 
         return float(spec["rho"])
     if spec["kind"] == "indep":
         return 0.0
-    U = spec["U"].double()
+    if spec["kind"] == "mixture":
+        mixture = spec["prediction"]
+        weighted = mixture.U[0].double() * mixture.weights[0].double().sqrt()[:, None, None]
+        U = weighted.transpose(0, 1).flatten(start_dim=1)
+    else:
+        U = spec["U"].double()
     S = torch.zeros(len(n_k), U.shape[1], dtype=torch.float64, device=U.device).index_add_(0, ids, U)
     off = (S * S).sum() - (U * U).sum()  # sum over i != j in the same block of U_i . U_j
     return float(off / pairs)

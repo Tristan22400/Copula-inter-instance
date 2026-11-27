@@ -141,7 +141,7 @@ def _forward_correlation(
     """Model forward (x_train, z_train, x_test) -> dense Sigma."""
     import torch
 
-    from copula_inter.copula.model import low_rank_correlation
+    from copula_inter.copula.model import build_copula
 
     x_train_t = torch.as_tensor(x_train_norm, dtype=torch.float32, device=device).unsqueeze(0)
     x_test_t = torch.as_tensor(x_test_norm, dtype=torch.float32, device=device).unsqueeze(0)
@@ -150,7 +150,7 @@ def _forward_correlation(
 
     with torch.no_grad():
         out = model(batch)
-        Sigma = low_rank_correlation(out["W"], out["s"], jitter=1e-4)
+        Sigma = build_copula(out, model.sigma_jitter, model.correlation_parametrization).correlation_summary()
     return Sigma[0].cpu().numpy()
 
 

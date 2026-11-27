@@ -47,7 +47,10 @@ import torch
 from omegaconf import MISSING
 
 from copula_inter.artifacts import atomic_write, canonical_digest
+from copula_inter.copula.correlation import GaussianCopulaMixture
+from copula_inter.copula.loss import copula_log_density
 from eval.runners.hydra_cli import hydra_entry
+from inference.copula_inference import sample_trajectories
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -451,12 +454,12 @@ def _score_split(
     z = m["z_test"].double().cpu().numpy()
     y_s = y_te[rows_used] / s
 
-    U = Dg = None
+    prediction = None
     t_cop = 0.0
     if "copula" in models:
         t0 = time.time()
         with torch.no_grad():
-            Ut, Dt = _copula_rows(
+            prediction = _copula_rows(
                 models["copula"],
                 xm[cop_pos],
                 torch.from_numpy(z_need[cop_pos]).float().to(dev),
@@ -466,7 +469,6 @@ def _score_split(
         if dev.type == "cuda":
             torch.cuda.synchronize()
         t_cop = time.time() - t0
-        U, Dg = Ut.double().cpu().numpy(), Dt.double().cpu().numpy()
 
     out: list[dict[str, Any]] = []
     for B, blocks in parts.items():
@@ -475,20 +477,44 @@ def _score_split(
             b = len(p)
             eps = rng.standard_normal((spec.n_samples, b))
             sigmas: dict[str, np.ndarray] = {"indep": np.eye(b), "exch": exchangeable(b, rho_exch)}
-            if U is not None and Dg is not None:
-                Ub, Db = U[p], Dg[p]
-                if spec.rank is not None:
-                    Ub, Db = truncate_rank(Ub, Db, spec.rank)
-                sigmas["copula"] = Ub @ Ub.T + np.diag(Db)
+            mixture = None
+            if prediction is not None:
+                sub = prediction.select(queries=torch.as_tensor(p, device=dev))
+                if sub.U.shape[1] == 1:
+                    Ub, Db = sub.U[0, 0].double().cpu().numpy(), sub.D[0, 0].double().cpu().numpy()
+                    if spec.rank is not None:
+                        Ub, Db = truncate_rank(Ub, Db, spec.rank)
+                    sigmas["copula"] = Ub @ Ub.T + np.diag(Db)
+                else:
+                    mixture = sub
+                    if spec.rank is not None:
+                        truncated = [
+                            truncate_rank(u, d, spec.rank)
+                            for u, d in zip(
+                                sub.U[0].double().cpu().numpy(), sub.D[0].double().cpu().numpy(), strict=True
+                            )
+                        ]
+                        us, ds = zip(*truncated, strict=True)
+                        mixture = GaussianCopulaMixture(
+                            torch.as_tensor(np.stack(us), device=dev).unsqueeze(0),
+                            torch.as_tensor(np.stack(ds), device=dev).unsqueeze(0),
+                            sub.logits,
+                        )
+                    sigmas["copula"] = mixture.correlation_summary()[0].cpu().numpy()
             marg_nll = float(-logf[p].sum())
             grid_crps = quantile_metrics(q[p], levels, y_s[p])["crps"]
             base = {"B": B, "block": bi, "n": b, "grid_crps": grid_crps}
             for name, sig in sigmas.items():
                 t0 = time.time()
-                _, Y = sample_block(sig, eps, q[p], levels)
+                if name == "copula" and mixture is not None:
+                    Y, _ = sample_trajectories(q[p], levels, mixture, spec.n_samples, rng=rng)
+                    z_batch = torch.as_tensor(z[p], device=dev).unsqueeze(0)
+                    cop = -float(copula_log_density(mixture, z_batch, torch.ones_like(z_batch, dtype=torch.bool)))
+                else:
+                    _, Y = sample_block(sig, eps, q[p], levels)
+                    cop = 0.0 if name == "indep" else _gauss_copula_nll(sig, z[p])
                 met = block_metrics(y_s[p], Y, spec.vs_order)
                 off = (sig.sum() - np.trace(sig)) / max(b * (b - 1), 1)
-                cop = 0.0 if name == "indep" else _gauss_copula_nll(sig, z[p])
                 out.append(
                     base
                     | met

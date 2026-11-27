@@ -12,7 +12,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from copula_inter.config_path import merge_configs
 from copula_inter.data.contracts import validate_episode
-from copula_inter.data.gp_bayes import theta_bayes_predictive
+from copula_inter.data.gp_bayes import bayes_predictive
 from copula_inter.data.gp_episodes import (
     _draw_gp,
     _ResidualMean,
@@ -197,7 +197,7 @@ def test_saved_mean_drives_the_analytic_pit() -> None:
         with pytest.raises(KeyError):
             saved_mean_at(ep, x_tr[:2] + 10.0)
         with pytest.raises(NotImplementedError):
-            theta_bayes_predictive(_cfg().data, ep, 8, torch.device("cpu"), seed=0)
+            bayes_predictive(_cfg().data, ep, 8, torch.device("cpu"), seed=0)
 
 
 def test_analytic_pit_is_refused_unless_for_diagnostics() -> None:

@@ -166,7 +166,7 @@ class CopulaJointModel(_JointBase):
             dev = torch.device(self._device)
             t0 = time.time()
             with torch.no_grad():
-                U, D = _copula_rows(
+                prediction = _copula_rows(
                     cop,
                     torch.from_numpy(self._x_ctx).to(dev),
                     torch.from_numpy(z_ctx).float().to(dev),
@@ -176,7 +176,13 @@ class CopulaJointModel(_JointBase):
             if dev.type == "cuda":
                 torch.cuda.synchronize()
             out["seconds_copula"] = time.time() - t0
-            out["U"], out["D"] = U.double().cpu().numpy(), D.double().cpu().numpy()
+            if prediction.U.shape[1] == 1:
+                out["U"] = prediction.U[0, 0].double().cpu().numpy()
+                out["D"] = prediction.D[0, 0].double().cpu().numpy()
+            else:
+                out["U"] = prediction.U[0].double().cpu().numpy()
+                out["D"] = prediction.D[0].double().cpu().numpy()
+                out["mixture_logits"] = prediction.logits[0].double().cpu().numpy()
         return out
 
     # ------------------------------------------------------------- backends

@@ -25,6 +25,7 @@ from eval.baselines.prefit import (
     _valid_cached_entry,
     episode_digest,
     episode_targets,
+    rescore_cached_nlls,
 )
 from eval.runners.eval_inputs import _PlannedEpisode
 from eval.runners.eval_tables import (
@@ -43,9 +44,9 @@ from copula_inter.copula.attainable import (
     expected_copula_nll,
     pit_moments,
 )
-from copula_inter.copula.loss import y_space_nll
-from copula_inter.copula.model import low_rank_correlation
-from copula_inter.data.gp_bayes import theta_bayes_predictive
+from copula_inter.copula.loss import copula_log_density, y_space_nll
+from copula_inter.copula.model import build_copula, low_rank_correlation
+from copula_inter.data.gp_bayes import bayes_predictive
 from copula_inter.marginal.pit import (
     TabICLLike,
     gp_analytical_posterior,
@@ -140,19 +141,33 @@ def _eval_icl_episode(
         }
         with torch.no_grad():
             out = icl_model(batch)
-            Sigma_icl = low_rank_correlation(
-                out["W"],
-                out.get("s"),
-                parametrization=getattr(icl_model, "correlation_parametrization", "covnorm"),
-                lam=out.get("lam"),
+            parametrization = getattr(icl_model, "correlation_parametrization", "covnorm")
+            mixture = (
+                build_copula(out, getattr(icl_model, "sigma_jitter", 1e-4), parametrization)
+                if "mixture_logits" in out
+                else None
+            )
+            Sigma_icl = (
+                mixture.correlation_summary()
+                if mixture is not None
+                else low_rank_correlation(
+                    out["W"],
+                    out.get("s"),
+                    parametrization=parametrization,
+                    lam=out.get("lam"),
+                )
             )  # (1, N, N)
         R_icl = Sigma_icl[0, :N, :N]
-        nlls["icl"] = corr_nll_single(R_icl, z_test)
+        test_mask = torch.ones(1, N, dtype=torch.bool, device=device)
+        nlls["icl"] = (
+            corr_nll_single(R_icl, z_test)
+            if mixture is None
+            else -float(copula_log_density(mixture, z_test.unsqueeze(0), test_mask)) / N
+        )
         R_dict["icl"] = R_icl
         if marginal_pit is not None:
-            test_mask = torch.ones(1, N, dtype=torch.bool, device=device)
             icl_parts = y_space_nll(
-                Sigma_icl[:, :N, :N],
+                Sigma_icl[:, :N, :N] if mixture is None else mixture,
                 marginal_pit["z_test"].to(device).unsqueeze(0),
                 marginal_pit["log_pdf_test"].to(device).unsqueeze(0),
                 test_mask,
@@ -297,6 +312,8 @@ class _EvalContext:
     tabicl_pit_k_folds: int
     oracle_mode: str
     prior_cfg: dict
+    # The evaluated copula head's rank (fit_kwargs["icl_rank"] is the per-episode baseline's).
+    head_rank: int
     fit_kwargs: dict[str, Any]
     # Baseline cache path, or None when caching is off.
     baseline_cache: str | None
@@ -349,7 +366,8 @@ def _episode_baselines(
     """The episode's baseline results: from its prefit entry, or fitted here and cached."""
     device, baseline_device = ctx.device, ctx.baseline_device
     if entry is not None:
-        return entry["nlls"], {k: v.to(device) for k, v in entry["R_dict"].items()}, entry["y_nlls"]
+        R_cached = {k: v.to(device) for k, v in entry["R_dict"].items()}
+        return rescore_cached_nlls(entry["nlls"], R_cached, ep["z_test"].to(device)), R_cached, entry["y_nlls"]
     # Serial fitting (one worker or a GPU baseline device): results moved to the
     # evaluation device; RNG saved/restored and one BLAS thread, matching the pool.
     with _snapshot_rng_and_threads(cpu_threads=1 if baseline_device.type == "cpu" else None):
@@ -550,19 +568,19 @@ def _attainable_rows(
     models the spread of z and not the shared bias the oracle knows, and "corr_z" = l(corr(C)),
     z's own correlation: the copula that models dependence only, neither the bias nor the
     over/under-dispersion of the marginals (diag C != 1) that R_C can still trade against.
-    With attainable.theta_bayes_draws > 0, the same from the theta-Bayes predictive (theta marginalised given the
-    context, gp_bayes.theta_bayes_predictive): M_bayes from its draws gives R_bayes, a copula a context-only
-    model with the kernel family and warps known could reach; "theta_bayes_attainable" = l(R_bayes) under
-    the TRUE M, "theta_bayes_attainable_r<r>" its rank-r version, "theta_bayes_attainable_centered" and "theta_bayes_corr_z" the
-    same from the Bayes covariance, "theta_bayes_bias_cos" = cos(m_bayes, m), "theta_bayes_attainable_self" under
-    M_bayes, "theta_bayes_ess" its importance ESS. Rows marg_theta_bayes_attainable (the marginal + R_bayes)
-    and oracle_theta_bayes (the predictive's own NLL). "icl_offdiag_abs", "<name>_offdiag_abs" and
+    With attainable.bayes_draws > 0, the same from the Bayes predictive (theta marginalised given the
+    context, gp_bayes.bayes_predictive): M_bayes from its draws gives R_bayes, a copula a context-only
+    model with the kernel family and warps known could reach; "bayes_attainable" = l(R_bayes) under
+    the TRUE M, "bayes_attainable_r<r>" its rank-r version, "bayes_attainable_centered" and "bayes_corr_z" the
+    same from the Bayes covariance, "bayes_bias_cos" = cos(m_bayes, m), "bayes_attainable_self" under
+    M_bayes, "bayes_ess" its importance ESS. Rows marg_bayes_attainable (the marginal + R_bayes)
+    and oracle_bayes (the predictive's own NLL). "icl_offdiag_abs", "<name>_offdiag_abs" and
     "icl_<name>_offdiag_corr" compare the head's off-diagonal correlations with R_dagger's and R_bayes's.
     Empty/nan without a known-theta posterior (ERA5, real data), a TabICL marginal, or attainable.enabled.
     """
     rows = {
         key: _NAN_PARTS.copy()
-        for key in ("marg_attainable", "marg_attainable_lowrank", "marg_theta_bayes_attainable", "oracle_theta_bayes")
+        for key in ("marg_attainable", "marg_attainable_lowrank", "marg_bayes_attainable", "oracle_bayes")
     }
     att = ctx.spec.attainable
     if not att.enabled or marginal_pit is None or ctx.tabicl_marginal is None or ctx.marginal_backend is not None:
@@ -594,7 +612,7 @@ def _attainable_rows(
         ) - N * torch.log(y_std.double())
         log_joint = torch.distributions.MultivariateNormal(mu, covariance_matrix=Sigma).log_prob(y_draws)
 
-    head_rank = int(ctx.fit_kwargs["icl_rank"])
+    head_rank = int(ctx.head_rank)
     parametrization = getattr(ctx.icl_model, "correlation_parametrization", "covnorm")
     R_full = attainable_correlation(M, None, max_iter=att.max_iter)
     C_true = M - torch.outer(m_true, m_true)
@@ -616,14 +634,14 @@ def _attainable_rows(
             R_head = R_r
 
     R_bayes = None
-    if att.theta_bayes_draws > 0:
-        bayes = theta_bayes_predictive(
+    if att.bayes_draws > 0:
+        bayes = bayes_predictive(
             ctx.prior_cfg,
             ep,
-            att.theta_bayes_draws,
+            att.bayes_draws,
             device,
             seed=(ctx.spec.seed * 1_000_033 + ep_i) % (2**31 - 1),
-            max_keep=att.theta_bayes_keep,
+            max_keep=att.bayes_keep,
         )
         with torch.no_grad():
             y_bayes = bayes.sample(att.n_samples, gen)
@@ -631,19 +649,19 @@ def _attainable_rows(
             y_test = ep["y_test"].to(device).double().unsqueeze(0)
             total = -float(bayes.log_prob(y_test)) / N
             marg = -float(bayes.marginal_log_prob(y_test)) / N
-        rows["oracle_theta_bayes"] = {"total": total, "marginal": marg, "copula": total - marg}
+        rows["oracle_bayes"] = {"total": total, "marginal": marg, "copula": total - marg}
         R_bayes = attainable_correlation(M_bayes, None, max_iter=att.max_iter)
-        efficiency["theta_bayes_attainable"] = expected_copula_nll(R_bayes, M)
-        efficiency["theta_bayes_attainable_self"] = expected_copula_nll(R_bayes, M_bayes)
-        efficiency["theta_bayes_ess"] = bayes.ess
+        efficiency["bayes_attainable"] = expected_copula_nll(R_bayes, M)
+        efficiency["bayes_attainable_self"] = expected_copula_nll(R_bayes, M_bayes)
+        efficiency["bayes_ess"] = bayes.ess
         C_bayes = M_bayes - torch.outer(m_bayes, m_bayes)
         R_bayes_centered = attainable_correlation(C_bayes, None, max_iter=att.max_iter)
-        efficiency["theta_bayes_attainable_centered"] = expected_copula_nll(R_bayes_centered, M)
-        efficiency["theta_bayes_corr_z"] = expected_copula_nll(_corr_of(C_bayes), M)
-        efficiency["theta_bayes_bias_cos"] = float(m_bayes @ m_true / (m_bayes.norm() * m_true.norm()).clamp_min(1e-12))
+        efficiency["bayes_attainable_centered"] = expected_copula_nll(R_bayes_centered, M)
+        efficiency["bayes_corr_z"] = expected_copula_nll(_corr_of(C_bayes), M)
+        efficiency["bayes_bias_cos"] = float(m_bayes @ m_true / (m_bayes.norm() * m_true.norm()).clamp_min(1e-12))
         for r in ranks:
             R_r = attainable_correlation(M_bayes, r, max_iter=att.max_iter, parametrization=parametrization)
-            efficiency[f"theta_bayes_attainable_r{r}"] = expected_copula_nll(R_r, M)
+            efficiency[f"bayes_attainable_r{r}"] = expected_copula_nll(R_r, M)
 
     z = marginal_pit["z_test"].to(device).unsqueeze(0)
     log_pdf = marginal_pit["log_pdf_test"].to(device).unsqueeze(0)
@@ -651,7 +669,7 @@ def _attainable_rows(
     for key, R in (
         ("marg_attainable", R_full),
         ("marg_attainable_lowrank", R_head),
-        ("marg_theta_bayes_attainable", R_bayes),
+        ("marg_bayes_attainable", R_bayes),
     ):
         if R is not None:
             parts = y_space_nll(R.to(device=device, dtype=z.dtype).unsqueeze(0), z, log_pdf, mask)
@@ -668,7 +686,7 @@ def _attainable_rows(
         iu = torch.triu_indices(N, N, offset=1, device=device)
         off_icl = R_icl.to(device).double()[iu[0], iu[1]]
         efficiency["icl_offdiag_abs"] = float(off_icl.abs().mean())
-        for name, R in (("attainable", R_full), ("theta_bayes", R_bayes)):
+        for name, R in (("attainable", R_full), ("bayes", R_bayes)):
             if R is not None:
                 off = R.double()[iu[0], iu[1]]
                 efficiency[f"{name}_offdiag_abs"] = float(off.abs().mean())
@@ -831,6 +849,8 @@ def _score_episode(
         "n_test": ep["z_test"].shape[0],
         "kernel": _kernel_composition_label(ep),
     }
+    if getattr(ctx.icl_model, "num_components", 1) > 1 and "icl" in efficiency:
+        efficiency["icl_correlation_summary"] = efficiency.pop("icl")
     if efficiency:
         # Expected copula NLL per point under M (see _attainable_rows); 0 = independence.
         meta["copula_efficiency"] = efficiency

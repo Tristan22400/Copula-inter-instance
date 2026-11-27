@@ -308,6 +308,42 @@ python -m copula_inter.repit_dataset data.repit_source_dir=./data/tabiclv2_val_s
 python -m copula_inter.train training.pit_overlay=tabpfn35
 ```
 
+### Compare Gaussian copula mixtures
+
+For a matched pilot on the live GP prior, use
+`model=copula_nano model.rank=32 training.live_generation=true`
+and keep the PIT checkpoint, seeds and training budget fixed. Use a distinct
+checkpoint directory and a short `wandb.name` for each variant. The standard GP preset has the
+TabICLv2 SCM residual prior disabled.
+
+| Variant | Additional model overrides |
+|---|---|
+| Single Gaussian | `model.num_components=1 model.mixture_weights=global` |
+| Two components, context attention | `model.num_components=2 model.mixture_weights=context` |
+| Three components, global | `model.num_components=3 model.mixture_weights=global` |
+| Three components, context attention | `model.num_components=3 model.mixture_weights=context` |
+| Five components, global | `model.num_components=5 model.mixture_weights=global` |
+| Five components, context attention | `model.num_components=5 model.mixture_weights=context` |
+| Ten components, context attention | `model.num_components=10 model.mixture_weights=context` |
+| Twenty components, context attention | `model.num_components=20 model.mixture_weights=context` |
+
+Add `model.mixture_means=true` (needs `num_components > 1`) to give each
+component a mean mu_k next to its correlation R_k: the copula of the Gaussian
+mixture, scored at t_i = F_i^{-1}(u_i) with F_i the marginal mixture CDF. With
+one component a mean leaves the copula unchanged, so K=1 is the baseline for
+both families. The beyondarena and EEG runners that rebuild a mixture from
+saved arrays do not carry the means yet.
+
+Evaluate each checkpoint on the same held-out episodes and with the same
+frozen marginal and PIT. Save each run's per-episode scores with
+`output.dump_episodes`, verify the episode IDs match, and compare the
+`icl` total using `paired_compare cluster=episode` for independent synthetic
+episodes. Report candidate-minus-baseline joint NLL
+in nats per valid query point. Whole-episode likelihood marginalizes one
+component for the full query set. Partition scores average separately
+evaluated subset likelihoods.
+
+
 ### Fine-tune on real ERA5
 
 Instead of synthetic GP kernels, this samples a random region and grid
@@ -347,8 +383,8 @@ table compares correlations on a shared `z_test`.
 - `oracle`: the exact-GP LOO, an idealized upper bound;
 - `tabpfn35_fast` / `kumo_small`: score against the marginal a run was trained
   with. Its weights default to the checkpoint's own `data.z_train_marginal_ckpt`
-  (override with `marginal.backend_ckpt=<path>`). Also pass
-  `autoregressive.enabled=false`.
+  (override with `marginal.backend_ckpt=<path>`). Leave the autoregressive row
+  off (the default): it needs the TabICL marginal.
 
 `output.dump_episodes=scores.json` saves per-episode scores, and
 `python -m eval.results scores.json` re-renders the totals later without loading
@@ -393,9 +429,8 @@ With $m=\mathbb E[z]$ (the marginals' bias), it also splits $R^\dagger$'s gain:
 $\mathrm{corr}(M-mm^\top)$ models dependence only, the best $R$ fitted to
 $M-mm^\top$ adds the trade against over/under-dispersion, and $R^\dagger$ adds the bias.
 
-`attainable.theta_bayes_draws=262144` (off by default, ~20 s per episode) adds the θ-Bayes
-reference (`copula_inter.data.gp_bayes`; keys `theta_bayes_*`, `marg_theta_bayes_attainable`,
-`oracle_theta_bayes`, named `bayes_*` before 2026-11-27): θ is importance-sampled from the generator's
+`attainable.bayes_draws=262144` (off by default, ~20 s per episode) adds the Bayes
+reference (`copula_inter.data.gp_bayes`): θ is importance-sampled from the generator's
 prior given the context, with the kernel family, active dims and hidden kernel warp kept
 known, and $M_{\text{Bayes}}$ from its predictive gives $R_{\text{Bayes}}$ (full rank and
 each rank $r$), scored under the true $M$. It is a warp-known reference that roughly bounds a
@@ -718,7 +753,7 @@ python -m eval.runners.ctr23_full_eval marginal=tabpfn35_fast data_id=44957 \
 
 ### The autoregressive row
 
-This row is on by default for the TabICL marginal. It uses the same marginal
+This row is off by default (`autoregressive.enabled=true`; TabICL marginal only). It uses the same marginal
 with no copula head, revealing the query points one at a time so that each
 prediction conditions on the ones already revealed:
 
@@ -734,7 +769,7 @@ copula head has to beat:
 
 | Override | Effect |
 |---|---|
-| `autoregressive.enabled=false` | Turn the row off |
+| `autoregressive.enabled=true` | Turn the row on (off by default: it only depends on the marginal, so run it once per marginal, not per checkpoint) |
 | `autoregressive.order=natural` | Reveal in grid order instead of a seeded per-episode permutation. An ICL model is not a coherent joint, so the total depends on the order; `natural` gives nearly every step a just-revealed neighbour and reads as a best case |
 | `autoregressive.conditioning=sample` | Append a draw instead of the true y (ancestral sampling). The number is then **not** a density of `y_test` and not comparable to the other rows; the table prints a warning |
 | `autoregressive.max_context=K` | Cap the chain's context. The episode's own P rows are always kept, and the oldest revealed rows are dropped first |

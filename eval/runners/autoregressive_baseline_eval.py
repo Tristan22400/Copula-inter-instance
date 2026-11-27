@@ -30,6 +30,7 @@ from copula_inter.checkpoint_registry import (
     resolve_checkpoint,
     resolve_marginal_checkpoint,
 )
+from copula_inter.copula.model import build_copula
 from copula_inter.era5.io import safe_cholesky
 from copula_inter.marginal.pit import (
     DEFAULT_K_FOLDS,
@@ -54,6 +55,7 @@ def _one_sample_pair(
     tabicl_marginal: TabICLLike,
     icl_model: CopulaTabICL,
     R_icl: torch.Tensor,
+    z_train: torch.Tensor,
     X_train: torch.Tensor,
     y_train: torch.Tensor,
     X_test: torch.Tensor,
@@ -64,11 +66,16 @@ def _one_sample_pair(
     seed: int,
 ) -> tuple[np.ndarray, np.ndarray]:
     """One joint sample per method in raw y units: the copula model (one marginal pass plus chol(Sigma) noise) and the chain (ancestral sampling)."""
-    N = X_test.shape[0]
-    Sigma_np = R_icl.detach().to(torch.float64).cpu().numpy()
-    L = torch.from_numpy(safe_cholesky(Sigma_np)).to(device=device, dtype=X_test.dtype)
-    z_shared = torch.randn(N, device=device, dtype=X_test.dtype)
-    z_copula = L @ z_shared
+    if icl_model.num_components > 1:
+        with torch.no_grad():
+            out = icl_model({"x_train": X_train[None], "z_train": z_train[None], "x_test": X_test[None]})
+        prediction = build_copula(out, icl_model.sigma_jitter, icl_model.correlation_parametrization)
+        gen = torch.Generator(device=prediction.U.device).manual_seed(seed)
+        z_copula = prediction.sample(1, gen)[0, 0]
+    else:
+        Sigma_np = R_icl.detach().to(torch.float64).cpu().numpy()
+        L = torch.from_numpy(safe_cholesky(Sigma_np)).to(device=device, dtype=X_test.dtype)
+        z_copula = L @ torch.randn(X_test.shape[0], device=device, dtype=X_test.dtype)
     u_copula = torch.clamp(0.5 * (1.0 + torch.erf(z_copula / (2.0**0.5))), 1e-6, 1.0 - 1e-6)
 
     logits = tabicl_forward(
@@ -179,6 +186,7 @@ def run(args: AutoregressiveBaselineSpec) -> None:
                 tabicl_marginal,
                 icl_model,
                 R_dict["icl"],
+                marginal_pit["z_train"].to(device),
                 X_train,
                 y_train,
                 X_test,

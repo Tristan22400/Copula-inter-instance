@@ -26,6 +26,7 @@ from torch import Tensor
 from copula_inter.backend_registry import COPULA_BACKBONES
 from copula_inter.copula import backbones as copula_backbones
 from copula_inter.copula.correlation import (
+    GaussianCopulaMixture,
     LowRankCorrelationFactor,
     cossim_correlation,
     sparse_covnorm_correlation,
@@ -134,14 +135,43 @@ def low_rank_correlation_factor(
     return LowRankCorrelationFactor(U=U * gamma.rsqrt().unsqueeze(-1), D=D / gamma)
 
 
+def build_copula(
+    out: dict[str, Tensor],
+    jitter: float = 1e-4,
+    parametrization: str = "covnorm",
+) -> GaussianCopulaMixture:
+    """Build normalized factors for likelihood and trajectory sampling."""
+    W, s, lam = out["W"], out.get("s"), out.get("lam")
+    logits = out.get("mixture_logits")
+    if logits is None:
+        factor = low_rank_correlation_factor(W, s, jitter, parametrization, lam)
+        return GaussianCopulaMixture(factor.U.unsqueeze(1), factor.D.unsqueeze(1), W.new_zeros((W.shape[0], 1)))
+
+    b, k, n, rank = W.shape
+    factor = low_rank_correlation_factor(
+        W.flatten(0, 1),
+        None if s is None else s.flatten(0, 1),
+        jitter,
+        parametrization,
+        None if lam is None else lam.expand(b, k).reshape(-1),
+    )
+    means = out.get("mixture_means")
+    if means is not None:
+        # A shift shared by all components leaves the copula unchanged; center it out.
+        means = means - (logits.softmax(dim=-1).unsqueeze(-1) * means).sum(dim=1, keepdim=True)
+    return GaussianCopulaMixture(factor.U.reshape(b, k, n, rank), factor.D.reshape(b, k, n), logits, means)
+
+
 def build_sigma(
     out: dict,
     cfg: DictConfig,
     jitter: float = 1e-4,
     test_mask: Optional[Tensor] = None,
 ) -> Tensor:
-    """Dense Sigma from a CopulaTabICL forward-pass dict, using cfg.model.correlation_parametrization."""
+    """Dense correlation summary from a CopulaTabICL forward pass."""
     parametrization = cfg.model.get("correlation_parametrization", "covnorm")
+    if "mixture_logits" in out:
+        return build_copula(out, jitter, parametrization).correlation_summary()
     return low_rank_correlation(
         out["W"],
         out.get("s"),
@@ -150,6 +180,48 @@ def build_sigma(
         parametrization=parametrization,
         lam=out.get("lam"),
     )
+
+
+class ContextMixtureGate(nn.Module):
+    """A position-free context self-attention block and one readout seed per component."""
+
+    def __init__(self, num_components: int, width: int = 32) -> None:
+        super().__init__()
+        self.feature_encoder = nn.Sequential(nn.Linear(2, width), nn.SiLU(), nn.Linear(width, width))
+        self.row_encoder = nn.Linear(width + 1, width)
+        self.interaction = nn.TransformerEncoderLayer(width, 4, width * 2, dropout=0, batch_first=True)
+        self.seeds = nn.Parameter(torch.randn(num_components, width) * 0.1)
+        self.readout = nn.MultiheadAttention(width, 4, batch_first=True)
+        hidden = nn.Linear(width + 1, width)
+        projection = nn.Linear(width, 1)
+        self.logit_head = nn.Sequential(hidden, nn.SiLU(), projection)
+        self.bias = nn.Parameter(torch.zeros(num_components))
+        nn.init.normal_(projection.weight, std=0.01)
+        nn.init.zeros_(projection.bias)
+
+    def forward(self, x: Tensor, z: Tensor, mask: Tensor) -> Tensor:
+        valid = mask.unsqueeze(-1)
+        count = mask.sum(dim=1, keepdim=True)
+        count_safe = count.clamp_min(1).unsqueeze(-1)
+        # Re-standardize within the context to cancel upstream joint affine normalization.
+        x = x.float().masked_fill(~valid, 0)
+        centered = (x - x.sum(dim=1, keepdim=True) / count_safe).masked_fill(~valid, 0)
+        var = centered.square().sum(dim=1, keepdim=True) / count_safe
+        scale = torch.where(var > 0, var.clamp_min(torch.finfo(x.dtype).tiny).sqrt(), 1)
+        x = (centered / scale).to(self.seeds.dtype)
+        z = z.masked_fill(~mask, 0).to(x.dtype)
+        pairs = torch.stack((x, z.unsqueeze(-1).expand_as(x)), dim=-1)
+        features = self.feature_encoder(pairs).mean(dim=-2)
+        rows = self.row_encoder(torch.cat((features, z.unsqueeze(-1)), dim=-1))
+
+        # A fallback token is visible only to an episode with no valid context rows.
+        rows = torch.cat((rows, rows.new_zeros((rows.shape[0], 1, rows.shape[-1]))), dim=1)
+        padding = torch.cat((~mask, count > 0), dim=1)
+        rows = self.interaction(rows, src_key_padding_mask=padding)
+        seeds = self.seeds.unsqueeze(0).expand(rows.shape[0], -1, -1)
+        summary, _ = self.readout(seeds, rows, rows, key_padding_mask=padding, need_weights=False)
+        size = count.to(summary.dtype).log1p().unsqueeze(1).expand(-1, seeds.shape[1], -1)
+        return self.logit_head(torch.cat((summary, size), dim=-1)).squeeze(-1) + self.bias
 
 
 class CopulaTabICL(nn.Module):
@@ -166,8 +238,22 @@ class CopulaTabICL(nn.Module):
         rank: int,
         correlation_parametrization: str = "covnorm",
         backbone_name: str = "tabicl",
+        num_components: int = 1,
+        mixture_weights: str = "global",
+        sigma_jitter: float = 1e-4,
+        mixture_means: bool = False,
     ) -> None:
         super().__init__()
+        if mixture_means and num_components < 2:
+            raise ValueError("model.mixture_means needs model.num_components > 1 (one component has no mean)")
+        if num_components < 1:
+            raise ValueError("model.num_components must be positive")
+        if mixture_weights not in {"global", "context"}:
+            raise ValueError("model.mixture_weights must be global or context")
+        self.num_components = num_components
+        self.mixture_weights = mixture_weights
+        self.sigma_jitter = sigma_jitter
+        self.mixture_means = mixture_means
         # Discover the feature dimension, then replace the quantile decoder with Identity.
         in_features = copula_backbones.strip_decoder(base)
 
@@ -180,20 +266,37 @@ class CopulaTabICL(nn.Module):
 
         # Copula head: r columns for W, plus one for s unless tanhnorm.
         head_out_dim = rank if correlation_parametrization in _NO_SCALAR_COLUMN else rank + 1
-        self.copula_head = nn.Linear(in_features, head_out_dim)
+        # Optional last column: the component mean mu_k at each query point.
+        self.mean_column = head_out_dim
+        head_out_dim += int(mixture_means)
+        self.copula_head = nn.Linear(in_features, num_components * head_out_dim)
         nn.init.normal_(self.copula_head.weight, std=0.02)
         nn.init.zeros_(self.copula_head.bias)
 
+        if num_components > 1:
+            if mixture_weights == "context":
+                self.context_gate = ContextMixtureGate(num_components)
+            else:
+                self.global_logits = nn.Parameter(torch.zeros(num_components))
+
         if correlation_parametrization == "sparse_covnorm":
             # softplus(-6) ~= 0.0025 starts the threshold near-inactive; at 0 the relu has no gradient.
-            self.sparse_lambda_raw = nn.Parameter(torch.full((1,), -6.0))
+            self.sparse_lambda_raw = nn.Parameter(torch.full((num_components,), -6.0))
 
-    def forward(self, batch: dict) -> dict:
-        """Forward over a padded batch from dataset.collate_fn.
+    def context_logits(self, batch: dict[str, Tensor]) -> Tensor | None:
+        """Compute mixture logits once from the fixed, pre-PIT-aligned context."""
+        if self.num_components == 1:
+            return None
+        x, z = batch.get("gate_x_train", batch["x_train"]), batch.get("gate_z_train", batch["z_train"])
+        if self.mixture_weights == "global":
+            return self.global_logits.expand(x.shape[0], -1)
+        mask = batch.get("train_mask")
+        if mask is None:
+            mask = torch.ones_like(z, dtype=torch.bool)
+        return self.context_gate(x, z, mask.bool())
 
-        Returns a dict with W: (B, N_max, r), plus s: (B, N_max) unless the
-        parametrization is "tanhnorm", plus lam: (1,) for "sparse_covnorm".
-        """
+    def forward(self, batch: dict[str, Tensor], *, mixture_logits: Tensor | None = None) -> dict[str, Tensor]:
+        """Keep the legacy K=1 outputs. For K>1 insert a component axis and add logits."""
         x_train = batch["x_train"]  # (B, P_max, d_x)
         x_test = batch["x_test"]  # (B, N_max, d_x)
         z_train = batch["z_train"]  # (B, P_max) — Z-space context labels
@@ -202,12 +305,20 @@ class CopulaTabICL(nn.Module):
         features = self.feature_extractor(X, z_train)  # (B, N_max, feature_dim)
         # Cast backbone features to the head's dtype (TabICL may return float16).
         features = features.to(dtype=self.copula_head.weight.dtype)
-        head_out = self.copula_head(features)  # (B, N_max, head_out_dim)
+        head_out = self.copula_head(features)
+        if self.num_components > 1:
+            head_out = head_out.unflatten(-1, (self.num_components, -1)).transpose(1, 2)
+            if mixture_logits is None:
+                mixture_logits = self.context_logits(batch)
         W = head_out[..., : self.rank]  # (B, N_max, r)
 
         out = {"W": W}
+        if mixture_logits is not None:
+            out["mixture_logits"] = mixture_logits
         if self.correlation_parametrization not in _NO_SCALAR_COLUMN:
             out["s"] = head_out[..., self.rank]  # (B, N_max)
+        if self.mixture_means:
+            out["mixture_means"] = head_out[..., self.mean_column]  # (B, K, N_max)
         if self.correlation_parametrization == "sparse_covnorm":
             out["lam"] = self.sparse_lambda_raw
         return out
@@ -230,6 +341,10 @@ def build_copula_transformer(cfg: DictConfig) -> CopulaTabICL:
         rank=int(cfg.model.rank),
         correlation_parametrization=str(cfg.model.get("correlation_parametrization", "covnorm")),
         backbone_name=backbone_name,
+        num_components=int(cfg.model.get("num_components", 1)),
+        mixture_weights=str(cfg.model.get("mixture_weights", "global")),
+        sigma_jitter=float(cfg.model.get("sigma_jitter", 1e-4)),
+        mixture_means=bool(cfg.model.get("mixture_means", False)),
     )
 
     lora_cfg = cfg.get("lora", {})
@@ -256,3 +371,24 @@ def build_copula_transformer(cfg: DictConfig) -> CopulaTabICL:
         for p in model.feature_extractor.parameters():
             p.requires_grad_(False)
     return model
+
+
+def predict_copula_chunks(model: CopulaTabICL, batch: dict[str, Tensor], query_batch: int) -> GaussianCopulaMixture:
+    """Assemble factors for a complete query event, with one gate evaluation."""
+    if query_batch < 1:
+        raise ValueError("query_batch must be positive")
+    logits = model.context_logits(batch)
+    factors = []
+    for x_query in batch["x_test"].split(query_batch, dim=1):
+        out = model({**batch, "x_test": x_query}, mixture_logits=logits)
+        prediction = build_copula(
+            {key: value.float() for key, value in out.items()}, model.sigma_jitter, model.correlation_parametrization
+        )
+        factors.append(prediction)
+    means = [part.M for part in factors]
+    return GaussianCopulaMixture(
+        torch.cat([part.U for part in factors], dim=2),
+        torch.cat([part.D for part in factors], dim=2),
+        factors[0].logits,
+        None if means[0] is None else torch.cat([m for m in means if m is not None], dim=2),
+    )

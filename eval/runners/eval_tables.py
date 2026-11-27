@@ -212,11 +212,8 @@ _TOTAL_NLL_ORDER = (
         ("marg_oracle_corr", "Marginal + oracle posterior corr. (known theta)"),
         ("marg_attainable_lowrank", "Marginal + attainable copula R-dagger (head rank, known theta)"),
         ("marg_attainable", "Marginal + attainable copula R-dagger (full rank, known theta)"),
-        (
-            "marg_theta_bayes_attainable",
-            "Marginal + theta-Bayes copula (theta marginalised; kernel, active dims, warp known)",
-        ),
-        ("oracle_theta_bayes", "theta-Bayes oracle (theta marginalised; kernel, active dims, warp known)"),
+        ("marg_bayes_attainable", "Marginal + Bayes attainable copula (theta marginalised)"),
+        ("oracle_bayes", "Bayes oracle (theta marginalised, family known)"),
         ("oracle_prior", "Oracle (prior, unconditioned)"),
         ("oracle_posterior", "Oracle (posterior, Schur-conditioned)"),
     ]
@@ -243,13 +240,12 @@ def _efficiency_rows(effs: list[dict]) -> list[tuple[str, str]]:
     rows += [(f"attainable_r{r}", f"Best Gaussian copula, rank {r}" + (" (head)" if r in head else "")) for r in ranks]
     rows.append(("attainable_centered", "R-dagger fitted to Cov(z) (bias m ignored)"))
     rows.append(("corr_z", "corr(z): dependence only (no bias, no dispersion)"))
-    rows.append(("theta_bayes_attainable", "theta-Bayes attainable (kernel, active dims, warp known)"))
+    rows.append(("bayes_attainable", "Bayes attainable (theta marginalised)"))
     rows += [
-        (f"theta_bayes_attainable_r{r}", f"theta-Bayes attainable, rank {r}" + (" (head)" if r in head else ""))
-        for r in ranks
+        (f"bayes_attainable_r{r}", f"Bayes attainable, rank {r}" + (" (head)" if r in head else "")) for r in ranks
     ]
-    rows.append(("theta_bayes_attainable_centered", "theta-Bayes attainable fitted to Cov(z)"))
-    rows.append(("theta_bayes_corr_z", "theta-Bayes corr(z)"))
+    rows.append(("bayes_attainable_centered", "Bayes attainable fitted to Cov(z)"))
+    rows.append(("bayes_corr_z", "Bayes corr(z)"))
     return rows + list(_EFFICIENCY_ROWS)
 
 
@@ -276,24 +272,24 @@ def _print_copula_efficiency(all_episode_meta: list[dict]) -> None:
         l_r, l_att = np.array(pairs).T
         eff = l_r.mean() / l_att.mean() if l_att.mean() != 0 else float("nan")
         print(f"  {label:<46}{len(pairs):>5}{l_r.mean():>+10.4f}{(l_r - l_att).mean():>+17.4f}{eff:>12.3f}")
-    bayes = [e for e in effs if "theta_bayes_attainable" in e and "icl" in e and np.isfinite(e["icl"])]
+    bayes = [e for e in effs if "bayes_attainable" in e and "icl" in e and np.isfinite(e["icl"])]
     if bayes:
         l_icl = np.mean([e["icl"] for e in bayes])
-        l_bayes = np.mean([e["theta_bayes_attainable"] for e in bayes])
-        ess = np.array([e["theta_bayes_ess"] for e in bayes])
+        l_bayes = np.mean([e["bayes_attainable"] for e in bayes])
+        ess = np.array([e["bayes_ess"] for e in bayes])
         print(
-            f"  ICL / theta-Bayes attainable = {l_icl / l_bayes:.3f} over {len(bayes)} episodes"
-            f"  (theta-Bayes on its own M: {np.mean([e['theta_bayes_attainable_self'] for e in bayes]):+.4f};"
+            f"  ICL / Bayes attainable = {l_icl / l_bayes:.3f} over {len(bayes)} episodes"
+            f"  (Bayes on its own M: {np.mean([e['bayes_attainable_self'] for e in bayes]):+.4f};"
             f" importance ESS median {np.median(ess):.0f}, < 10 in {np.mean(ess < 10):.0%})"
         )
     diag = {
         "mean_bias_sq": "mean(E[z]^2), the marginals' bias",
-        "theta_bayes_bias_cos": "cos(E_bayes[z], E[z])",
+        "bayes_bias_cos": "cos(E_bayes[z], E[z])",
         "icl_offdiag_abs": "mean |R_icl off-diagonal|",
         "attainable_offdiag_abs": "mean |R-dagger off-diagonal|",
-        "theta_bayes_offdiag_abs": "mean |R_bayes off-diagonal|",
+        "bayes_offdiag_abs": "mean |R_bayes off-diagonal|",
         "icl_attainable_offdiag_corr": "corr(R_icl, R-dagger) off-diagonal",
-        "icl_theta_bayes_offdiag_corr": "corr(R_icl, R_bayes) off-diagonal",
+        "icl_bayes_offdiag_corr": "corr(R_icl, R_bayes) off-diagonal",
     }
     for key, label in diag.items():
         vals = np.array([e[key] for e in effs if key in e and np.isfinite(e[key])])

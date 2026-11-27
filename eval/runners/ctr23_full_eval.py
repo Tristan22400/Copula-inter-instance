@@ -62,6 +62,9 @@ import torch
 from omegaconf import MISSING
 
 from copula_inter.artifacts import atomic_write, canonical_digest
+from copula_inter.copula.correlation import GaussianCopulaMixture
+from copula_inter.copula.loss import copula_log_density
+from copula_inter.copula.model import predict_copula_chunks
 from eval.runners.hydra_cli import hydra_entry
 
 if TYPE_CHECKING:
@@ -304,30 +307,22 @@ def _backend_with_context(
 
 def _copula_rows(
     cop: CopulaTabICL, x_tr: torch.Tensor, z_tr: torch.Tensor, x_te: torch.Tensor, batch: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """(U (N, r), D (N,)) of the copula's Sigma for every test row, query_batch rows per forward."""
-    from copula_inter.copula.model import low_rank_correlation_factor
-
-    Us, Ds = [], []
-    for s in range(0, x_te.shape[0], batch):
-        out = cop({"x_train": x_tr[None], "x_test": x_te[None, s : s + batch], "z_train": z_tr[None]})
-        sv = out.get("s")
-        fac = low_rank_correlation_factor(
-            out["W"].float(),
-            None if sv is None else sv.float(),
-            parametrization=cop.correlation_parametrization,
-            lam=out.get("lam"),
-        )
-        Us.append(fac.U[0])
-        Ds.append(fac.D[0])
-    return torch.cat(Us), torch.cat(Ds)
+) -> GaussianCopulaMixture:
+    """Component factors over all query rows, assembled in bounded forward batches."""
+    return predict_copula_chunks(cop, {"x_train": x_tr[None], "z_train": z_tr[None], "x_test": x_te[None]}, batch)
 
 
 def _partition_scores(
-    U: torch.Tensor, D: torch.Tensor, z: torch.Tensor, chunks: list[np.ndarray]
+    prediction: GaussianCopulaMixture, z: torch.Tensor, chunks: list[np.ndarray]
 ) -> tuple[float, float, int]:
-    """(copula NLL per point summed over chunks / N, chunk win rate, number of chunks)."""
-    nlls = [chunk_copula_nll(U[c], D[c], z[c]) for c in (torch.as_tensor(c, device=U.device) for c in chunks)]
+    """Per-point partition NLL, subset win rate and count. Each subset uses the context logits."""
+    nlls = []
+    for chunk in chunks:
+        idx = torch.as_tensor(chunk, device=z.device)
+        sub = z[idx].unsqueeze(0)
+        nlls.append(
+            -float(copula_log_density(prediction.select(queries=idx), sub, torch.ones_like(sub, dtype=torch.bool)))
+        )
     return float(sum(nlls) / z.numel()), float(np.mean([v < 0 for v in nlls])), len(chunks)
 
 
@@ -469,24 +464,36 @@ def _score_fold(
     t0 = time.time()
     z = z.to(dev)
     with torch.no_grad():
-        U, D = _copula_rows(cop, x_tr, m["z_train"].float(), x_te, spec.query_batch)
+        prediction = _copula_rows(cop, x_tr, m["z_train"].float(), x_te, spec.query_batch)
     row["seconds_copula"] = time.time() - t0
-    row["copula_whole"] = chunk_copula_nll(U, D, z) / N
+    row["copula_whole"] = (
+        -float(copula_log_density(prediction, z[None], torch.ones_like(z[None], dtype=torch.bool))) / N
+    )
     parts = {
         "random": ctr23.random_partition(rng, np.arange(N), spec.chunk_size),
         "dyadic_knn": ctr23.dyadic_knn_partition(rng, data.Xs[test], np.arange(N), spec.chunk_size),
     }
     for name, chunks in parts.items():
-        c, win, n_chunks = _partition_scores(U, D, z, chunks)
+        c, win, n_chunks = _partition_scores(prediction, z, chunks)
         row[f"copula_{name}"] = c
         row[f"chunk_win_rate_{name}"] = win
         row[f"n_chunks_{name}"] = n_chunks
     for t in TARGETS:
         row[f"total_{t}"] = row["marginal_nll"] + row[f"copula_{t}"]
     # Mean |Sigma_ij| over i != j (Sigma's off-diagonal is U U^T's).
-    offdiag = (U @ U.T).abs().sum() - (U * U).sum(-1).sum() if N <= 20000 else torch.tensor(float("nan"))
+    offdiag = float("nan")
+    if N <= 20000:
+        summary = prediction.correlation_summary()[0]
+        offdiag = float(summary.abs().sum() - summary.diagonal().abs().sum())
     row["mean_abs_offdiag_corr"] = float(offdiag) / max(N * (N - 1), 1)
-    arrays |= {"U": U.cpu().numpy(), "D": D.cpu().numpy()}
+    if prediction.U.shape[1] == 1:
+        arrays |= {"U": prediction.U[0, 0].cpu().numpy(), "D": prediction.D[0, 0].cpu().numpy()}
+    else:
+        arrays |= {
+            "U": prediction.U[0].cpu().numpy(),
+            "D": prediction.D[0].cpu().numpy(),
+            "mixture_logits": prediction.logits[0].cpu().numpy(),
+        }
     return row, arrays
 
 

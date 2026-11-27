@@ -46,7 +46,7 @@ from eval.viz.correlation_plots import (
     plot_correlation_heatmaps,
     plot_correlation_vs_distance,
 )
-from inference.copula_inference import get_test_correlation, load_copula_model, sample_trajectories
+from inference.copula_inference import get_test_copula, load_copula_model, sample_trajectories
 
 BENCHMARK_NAMES = ["spatial_housing", "sensor_imputation", "synthetic_bbo"]
 # TabICL's native quantile levels (p_j = j/1001).
@@ -88,7 +88,10 @@ def run_episode(
     Z_train = tabicl_loo_pit(tabicl_reg, X_train_n, y_train, probs, k_folds=10, seed=seed)
 
     R_independent = independent.get_correlation(n_test)
-    R_copula = get_test_correlation(copula_model, X_train_n, Z_train, X_test_n)
+    copula = get_test_copula(copula_model, X_train_n, Z_train, X_test_n)
+    R_copula = copula.correlation_summary()[0].cpu().numpy()
+    R_copula = 0.5 * (R_copula + R_copula.T)
+    np.fill_diagonal(R_copula, 1.0)
 
     gp_mean, gp_cov = standard_gp.fit_predict(X_train, y_train, X_test, seed=seed)
     qgrid_gp, probs_gp, R_gp = gp_to_quantile_and_R(gp_mean, gp_cov, probs)
@@ -114,9 +117,10 @@ def run_episode(
     R_by_method = {}
     pair_series: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for method_name, (qgrid, method_probs, R) in methods.items():
-        samples, n_clipped = sample_trajectories(qgrid, method_probs, R, n_samples, rng=rng)
+        distribution = copula if method_name == "copula" and copula.U.shape[1] > 1 else R
+        samples, n_clipped = sample_trajectories(qgrid, method_probs, distribution, n_samples, rng=rng)
         es = compute_energy_score(samples, y_test)
-        nll = compute_joint_nll(qgrid, method_probs, R, y_test)
+        nll = compute_joint_nll(qgrid, method_probs, distribution, y_test)
         corr_frob = float(np.linalg.norm(R - R_true, "fro") / n_test) if R_true is not None else None
         records.append(
             {
