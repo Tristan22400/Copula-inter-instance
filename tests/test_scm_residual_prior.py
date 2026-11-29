@@ -82,6 +82,7 @@ LAMBDA_ONE: dict[str, Any] = {"lambda_p0": 0.0, "lambda_p1": 1.0}
 PINNED_MEAN: dict[str, Any] = {"lambda_p0": 0.0, "lambda_p1": 0.0, "mean_amp_lognormal_scale": 0.0}
 
 
+@pytest.mark.slow
 def test_lambda_zero_is_iid_given_the_scm() -> None:
     episodes = generate_gp_batch(_cfg(**LAMBDA_ZERO), 16, return_kernel_metadata=True)
     ratios = []
@@ -95,6 +96,7 @@ def test_lambda_zero_is_iid_given_the_scm() -> None:
     assert abs(sum(ratios) / len(ratios) - 1.0) < 0.2
 
 
+@pytest.mark.slow
 def test_lambda_one_matches_the_zero_mean_gp_path() -> None:
     """A zero mean with kernel_factor 1 draws exactly the existing GP path's episodes."""
     cfg = _cfg(**LAMBDA_ONE)
@@ -115,6 +117,7 @@ def test_lambda_one_matches_the_zero_mean_gp_path() -> None:
         assert torch.allclose(scm.R_star[b], R_ref, atol=1e-5)
 
 
+@pytest.mark.slow
 def test_conditional_oracle_matches_monte_carlo() -> None:
     episodes = generate_gp_batch(_cfg(P=8, N=5, **PINNED_MEAN), 1, return_kernel_metadata=True)
     ep = episodes[0]
@@ -145,6 +148,7 @@ def test_conditional_oracle_matches_monte_carlo() -> None:
 DECOUPLED: dict[str, Any] = {"lambda_p0": 0.0, "lambda_p1": 0.0}
 
 
+@pytest.mark.slow
 def test_decoupled_share_is_induced_by_the_two_amplitudes() -> None:
     episodes = generate_gp_batch(_cfg(**DECOUPLED), 16, return_kernel_metadata=True)
     shares = []
@@ -162,6 +166,7 @@ def test_decoupled_share_is_induced_by_the_two_amplitudes() -> None:
     assert min(shares) < 0.3 and max(shares) > 0.7
 
 
+@pytest.mark.slow
 def test_decoupled_endpoints() -> None:
     iid = generate_gp_batch(_cfg(**LAMBDA_ZERO), 4, return_kernel_metadata=True)
     for ep in iid:
@@ -177,12 +182,14 @@ def test_decoupled_endpoints() -> None:
         assert torch.allclose(ep["R_star"], R_ref, atol=1e-5)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("amps", [PINNED_MEAN, DECOUPLED])
 def test_analytic_pit_matches_the_generator(amps: dict[str, Any]) -> None:
     for ep in generate_gp_batch(_cfg(**amps), 3, return_kernel_metadata=True):
         assert torch.allclose(gp_analytical_pit(ep)["z_test"], ep["z_test"], atol=1e-3)
 
 
+@pytest.mark.slow
 def test_saved_mean_drives_the_analytic_pit() -> None:
     episodes = generate_gp_batch(_cfg(**PINNED_MEAN), 4, return_kernel_metadata=True)
     for ep in episodes:
@@ -200,6 +207,7 @@ def test_saved_mean_drives_the_analytic_pit() -> None:
             bayes_predictive(_cfg().data, ep, 8, torch.device("cpu"), seed=0)
 
 
+@pytest.mark.slow
 def test_analytic_pit_is_refused_unless_for_diagnostics() -> None:
     cfg = _cfg()
     cfg.data.z_train_source = "analytic"
@@ -209,11 +217,13 @@ def test_analytic_pit_is_refused_unless_for_diagnostics() -> None:
     assert len(generate_gp_batch(cfg, 2)) == 2
 
 
+@pytest.mark.slow
 def test_only_the_tabiclv2_graph_prior_is_accepted() -> None:
     with pytest.raises(ValueError, match="graph_scm"):
         generate_gp_batch(_cfg(prior_type="mix_scm"), 2)
 
 
+@pytest.mark.slow
 def test_episodes_satisfy_the_contracts_and_align_rows() -> None:
     P, N, d = 10, 7, 5
     # The calibration rows of tabicl_split come after train and test; lambda=0 makes y - m pure noise,
@@ -235,6 +245,7 @@ def test_episodes_satisfy_the_contracts_and_align_rows() -> None:
         validate_episode(episodes[0] | {"mean_train": torch.zeros(P + 1)})
 
 
+@pytest.mark.slow
 def test_gp_episodes_of_an_scm_run_share_the_schema() -> None:
     episodes = generate_gp_batch(_cfg(prob=0.0), 3, return_kernel_metadata=True)
     for ep in episodes:
@@ -248,6 +259,7 @@ def test_gp_episodes_of_an_scm_run_share_the_schema() -> None:
         assert torch.equal(k_scaled(x_tr, x_tr), k_raw(x_tr, x_tr))
 
 
+@pytest.mark.slow
 def test_same_seed_same_episodes() -> None:
     runs = [generate_gp_batch(_cfg(seed=11), 6, return_kernel_metadata=True) for _ in range(2)]
     for a, b in zip(*runs):
@@ -261,6 +273,7 @@ def test_same_seed_same_episodes() -> None:
     assert torch.equal(first.X, second.X) and torch.equal(first.g, second.g)
 
 
+@pytest.mark.slow
 def test_degenerate_graph_tables_are_redrawn(monkeypatch: pytest.MonkeyPatch) -> None:
     import copula_inter.data.scm_prior as scm_prior
 
@@ -287,6 +300,7 @@ def test_extratrees_gate_checks_held_out_targets() -> None:
     assert rejected.tolist() == [False, True, False]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("mode", ["random", "axis"])
 def test_scm_episode_gates_use_final_split_and_posterior(mode: str) -> None:
     cfg = _cfg(seed=11, P=24, N=24, min_query_mse_gain=0.01, min_copula_information=0.01, lambda_p0=0.5)
@@ -309,6 +323,7 @@ def test_scm_episode_gates_use_final_split_and_posterior(mode: str) -> None:
         )
 
 
+@pytest.mark.slow
 def test_fixed_sets_synthesize_scm_episodes_in_float64() -> None:
     """Validation probes synthesize under a float64 default dtype; the SCM tables must still draw."""
     episodes = generate_fixed_gp_batch(_cfg(**PINNED_MEAN), 3, return_kernel_metadata=True)
@@ -318,6 +333,7 @@ def test_fixed_sets_synthesize_scm_episodes_in_float64() -> None:
         assert ep["y_train"].dtype == torch.float32
 
 
+@pytest.mark.slow
 def test_scm_tables_have_the_requested_shape() -> None:
     seed_everything(0)
     draw = sample_scm_tables(4, 30, 6, "graph_scm", device="cpu")
@@ -339,6 +355,7 @@ def test_amplitude_mixture_weights_and_location() -> None:
     assert abs(float(inner.log().median()) + 1.0) < 0.05  # LogNormal(-1, 1.5^2)
 
 
+@pytest.mark.slow
 def test_scm_shapes_follow_the_tabiclv2_prior() -> None:
     """prior_shapes: d ~ round(Uniform(1, 100)), P = int(1024 Uniform(0.3, 0.9)), N = 1024 - P per call."""
     shapes = []
@@ -351,6 +368,7 @@ def test_scm_shapes_follow_the_tabiclv2_prior() -> None:
     assert len({d for _, d in shapes}) > 2 and len({P for P, _ in shapes}) > 2
 
 
+@pytest.mark.slow
 def test_the_removed_coupled_mode_is_refused() -> None:
     with pytest.raises(ValueError, match="coupled mode was removed"):
         generate_gp_batch(_cfg(amplitude_mode="coupled"), 2)
@@ -366,6 +384,7 @@ def test_manifest_identity_ignores_a_disabled_scm_prior() -> None:
     assert generation_spec(enabled, None) != generation_spec(other, None)
 
 
+@pytest.mark.slow
 def test_disabled_prior_draws_the_same_episodes_as_no_block() -> None:
     cfg = _cfg(seed=4)
     cfg.data.scm_residual.enabled = False
@@ -397,6 +416,7 @@ def test_context_rows_follow_the_configured_log_uniform_split() -> None:
         sample_v2_train_test_sizes(10, 1000, "normal")
 
 
+@pytest.mark.slow
 def test_prior_shaped_episodes_use_the_configured_context_rows() -> None:
     cfg = _cfg(prior_shapes=True, prior_P_min=10, prior_P_max=40, **PINNED_MEAN)
     episodes = generate_gp_batch(cfg, 2)
@@ -439,6 +459,7 @@ def test_non_random_splits_put_the_queries_where_the_mode_says() -> None:
                 assert any(bool(qry[:, j].min() >= ctx[:, j].max()) for j in range(d))
 
 
+@pytest.mark.slow
 def test_split_modes_keep_the_oracle_and_the_default_dataset_identity() -> None:
     from copula_inter.data.gp_episodes import split_mode_probs
 
@@ -460,6 +481,7 @@ def test_split_modes_keep_the_oracle_and_the_default_dataset_identity() -> None:
         split_mode_probs(bad)
 
 
+@pytest.mark.slow
 def test_query_subsample_keeps_the_posterior_sub_block() -> None:
     """data.query_rows: the kept rows' fields are the episode's at those rows, R_star its sub-block."""
     ep = generate_gp_batch(_cfg(seed=3, N=10), 1, return_kernel_metadata=True)[0]
@@ -493,6 +515,7 @@ def test_manifest_identity_ignores_unset_query_rows() -> None:
     assert generation_spec(kept, None) != generation_spec(base, None)
 
 
+@pytest.mark.slow
 def test_posterior_oracle_fields_survive_the_query_subsample() -> None:
     """store_posterior_oracle: saved mu_post / sigma_post / R_post are the posterior, and subsample exactly."""
     ep = generate_gp_batch(_cfg(seed=5, N=10), 1, return_kernel_metadata=True)[0]

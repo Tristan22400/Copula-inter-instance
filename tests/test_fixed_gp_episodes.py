@@ -19,7 +19,9 @@ _XY = ("x_norm_train", "x_norm_test", "y_train", "y_test", "x_kernel_train", "x_
 
 @pytest.fixture
 def cfg() -> DictConfig:
-    cfg = compose_config(config_dir(__file__), "config")
+    # The plain GP prior: the default scm_residual preset draws its tables from TabICLv2's
+    # float32 SCM prior at its own (P, N), which this float64-synthesis contract does not cover.
+    cfg = compose_config(config_dir(__file__), "config", overrides=["experiment=gp"])
     cfg.data.P_min, cfg.data.P_max = 24, 40
     cfg.data.N_min, cfg.data.N_max = 16, 24
     cfg.seed = 20260723

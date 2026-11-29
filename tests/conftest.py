@@ -12,6 +12,13 @@ from omegaconf import OmegaConf
 if TYPE_CHECKING:
     from omegaconf import DictConfig
 
+# pytest-xdist runs one worker per core; torch would give each worker one thread per core
+# and oversubscribe the CPUs several times over (CI sets OMP_NUM_THREADS=1 for the same
+# reason). The variable also reaches the subprocesses the end-to-end tests launch.
+if os.environ.get("PYTEST_XDIST_WORKER"):
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    torch.set_num_threads(int(os.environ["OMP_NUM_THREADS"]))
+
 # Make src/ importable
 _TESTS = os.path.dirname(os.path.abspath(__file__))
 

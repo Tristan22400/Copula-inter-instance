@@ -27,6 +27,8 @@ def _live_r_star(kernel: str, n_episodes: int, n_test: int, seed: int) -> list[t
         config_dir(copula_inter.__file__),
         "config",
         [
+            # The plain GP prior, not the default scm_residual preset.
+            "experiment=gp",
             f"data.kernel={kernel}",
             "data.systematic_composition=false",
             "data.z_train_source=analytic",

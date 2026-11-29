@@ -16,6 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 
 REPO = Path(__file__).resolve().parents[1]
@@ -41,6 +42,7 @@ def _run(args: list[str], cwd: Path) -> None:
     assert proc.returncode == 0, f"{args[0]} failed ({proc.returncode}):\n{proc.stdout[-4000:]}\n{proc.stderr[-4000:]}"
 
 
+@pytest.mark.slow
 def test_generate_train_eval_pipeline(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     ckpt_dir = tmp_path / "ckpt"
