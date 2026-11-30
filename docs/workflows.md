@@ -403,6 +403,7 @@ tables. Rows that pick or mix GPs:
 | GP-MLE (BIC-weighted mixture) | context only, weights $\propto e^{\mathrm{BIC}_k}$ | competitor |
 | Marginal + GP-MLE posterior corr. (BIC) | the same marginal as our model, $R_{po}(\hat\theta)$ as copula | matched competitor of the copula head |
 | GP-MLE (Laplace-evidence-selected), Laplace BMA, Marginal + GP-MLE posterior corr. (Laplace) | the same three with the Laplace evidence $\log p(y_C\mid k)$ in place of BIC (`laplace_log_evidence`: the MAP point refined with the constraint Jacobian, minus $\tfrac12\log\det H$) | competitors |
+| Marginal + GP with Mean (RBF, Matern32) | the zero-mean GP fitted on the marginal's $z_{\text{train}}$, scored as $z_{\text{test}}\sim\mathcal N(m, R)$ with its kriging mean $m$ and posterior correlation $R$ (unit variances kept); not a best-of-baselines candidate | matched competitor of a `model.predict_mean` copula |
 | Marginal + oracle posterior corr. | the same marginal, $R_{po}(\theta)$ of the true GP | reference (synthetic only) |
 | Best-of-Baselines, Best GP | query labels | reference, not a method |
 

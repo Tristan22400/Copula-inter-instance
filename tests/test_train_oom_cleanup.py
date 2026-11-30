@@ -48,7 +48,7 @@ def test_oom_unwinds_train_step_graph(monkeypatch: MonkeyPatch) -> None:
         graph_ref["tensor"] = weakref.ref(W)
         return W[..., :1] @ W[..., :1].transpose(-1, -2)
 
-    def fake_nll(Sigma: Any, *_args: Any) -> dict[str, Any]:
+    def fake_nll(Sigma: Any, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
         total = Sigma.square().mean()
         return {"total": total, "copula": total, "marginal": total}
 

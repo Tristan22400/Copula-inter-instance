@@ -43,9 +43,14 @@ def _eval_zero_mean_gp_baselines(
 ) -> tuple[dict[str, float], dict[str, Tensor], dict[str, dict[str, float]]]:
     """Zero-mean GP-MLE baselines on marginal_pit["z_train"] (the model's own marginal input).
 
-    nlls/R_dict use the shared ep["z_test"] like every baseline; y_space_nlls
-    use marginal_pit's z_test/log_pdf_test like the ICL row. Not cached (depends
-    on the marginal).
+    Per kernel, one fit gives two rows:
+        gp_zeromean_<k>: z_test ~ N(0, R), R the posterior correlation at the queries.
+        gp_withmean_<k>: z_test ~ N(m, R), m the GP's posterior (kriging) mean, unit
+            variances kept: the baseline counterpart of a predict_mean copula.
+    nlls use the shared ep["z_test"] like every baseline; y_space_nlls use
+    marginal_pit's z_test/log_pdf_test like the ICL row. R_dict holds only the
+    zero-mean rows, since best-of-baselines selection scores correlations with
+    zero mean. Not cached (depends on the marginal).
     """
     X_train = ep["x_norm_train"].to(device)  # (P, d_x)
     X_test = ep["x_norm_test"].to(device)  # (N, d_x)
@@ -60,6 +65,7 @@ def _eval_zero_mean_gp_baselines(
     y_space_nlls: dict[str, dict[str, float]] = {}
     for kname in _ZEROMEAN_GP_KERNELS:
         label = f"gp_zeromean_{kname}"
+        label_mean = f"gp_withmean_{kname}"
         try:
             fit = fit_zero_mean_gp_on_marginal(
                 X_train,
@@ -81,11 +87,24 @@ def _eval_zero_mean_gp_baselines(
                 test_mask,
             )
             y_space_nlls[label] = {k: v.item() for k, v in parts.items()}
+            mean = fit["mean"].to(device=device, dtype=z_test.dtype).unsqueeze(0)
+            nlls[label_mean] = y_space_nll(
+                fit["R"].unsqueeze(0), z_test.unsqueeze(0), torch.zeros_like(z_test).unsqueeze(0), test_mask, mean=mean
+            )["copula"].item()
+            parts = y_space_nll(
+                fit["R"].unsqueeze(0),
+                marginal_pit["z_test"].to(device).unsqueeze(0),
+                marginal_pit["log_pdf_test"].to(device).unsqueeze(0),
+                test_mask,
+                mean=mean,
+            )
+            y_space_nlls[label_mean] = {k: v.item() for k, v in parts.items()}
         except Exception as exc:
             print(f"  [{label}] failed: {exc}")
-            nlls[label] = float("nan")
+            nlls[label] = nlls[label_mean] = float("nan")
             R_dict[label] = R_I.clone()
             y_space_nlls[label] = _NAN_PARTS.copy()
+            y_space_nlls[label_mean] = _NAN_PARTS.copy()
     return nlls, R_dict, y_space_nlls
 
 

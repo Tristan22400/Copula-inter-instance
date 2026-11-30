@@ -159,11 +159,16 @@ def _eval_icl_episode(
             )  # (1, N, N)
         R_icl = Sigma_icl[0, :N, :N]
         test_mask = torch.ones(1, N, dtype=torch.bool, device=device)
-        nlls["icl"] = (
-            corr_nll_single(R_icl, z_test)
-            if mixture is None
-            else -float(copula_log_density(mixture, z_test.unsqueeze(0), test_mask)) / N
-        )
+        # predict_mean checkpoints (K = 1 only): z_test ~ N(m, R), so both scores shift the quadratic term by m.
+        m_icl = out["m"][:, :N].float() if "m" in out else None
+        if mixture is not None:
+            nlls["icl"] = -float(copula_log_density(mixture, z_test.unsqueeze(0), test_mask)) / N
+        elif m_icl is None:
+            nlls["icl"] = corr_nll_single(R_icl, z_test)
+        else:
+            nlls["icl"] = y_space_nll(
+                Sigma_icl[:, :N, :N], z_test.unsqueeze(0), torch.zeros_like(z_test).unsqueeze(0), test_mask, mean=m_icl
+            )["copula"].item()
         R_dict["icl"] = R_icl
         if marginal_pit is not None:
             icl_parts = y_space_nll(
@@ -171,6 +176,7 @@ def _eval_icl_episode(
                 marginal_pit["z_test"].to(device).unsqueeze(0),
                 marginal_pit["log_pdf_test"].to(device).unsqueeze(0),
                 test_mask,
+                mean=m_icl,
             )
             icl_y_parts = {k: v.item() for k, v in icl_parts.items()}
     except Exception as exc:

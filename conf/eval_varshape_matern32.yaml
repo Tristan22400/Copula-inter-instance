@@ -3,6 +3,8 @@
 # (eval/results/varshape/matern32/results_partial.json), so later gp_tasks.yaml edits do not change it.
 defaults:
   - config
+  # The plain GP prior, not config.yaml's default scm_residual preset.
+  - override /experiment: gp
   - _self_
 
 data:

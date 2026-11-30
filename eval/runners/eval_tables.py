@@ -32,6 +32,8 @@ _METHOD_ORDER = [
     ("gp_laplace", "GP-MLE (Laplace-evidence-selected, context only)"),
     ("gp_zeromean_rbf", "Marginal + Zero Mean GP (RBF)"),
     ("gp_zeromean_matern32", "Marginal + Zero Mean GP (Matern32)"),
+    ("gp_withmean_rbf", "Marginal + GP with Mean (RBF)"),
+    ("gp_withmean_matern32", "Marginal + GP with Mean (Matern32)"),
     ("dkl_rbf", "Deep Kernel Learning (RBF)"),
     ("dkl_matern32", "Deep Kernel Learning (Matern32)"),
     ("dkl_rq", "Deep Kernel Learning (RQ)"),
@@ -185,7 +187,7 @@ _GP_SELECTION_ROWS = [
 
 
 # Ordinary GP baselines, for the post-hoc best-GP competitor.
-_GP_TOTAL_KEYS = tuple(k for k, _ in _RANK_KEYS if k.startswith("gp_mle_") or k.startswith("gp_zeromean_"))
+_GP_TOTAL_KEYS = tuple(k for k, _ in _RANK_KEYS if k.startswith(("gp_mle_", "gp_zeromean_", "gp_withmean_")))
 
 
 # Total-NLL rank: adds the context-only GP selections (not the copies of a ranked row),

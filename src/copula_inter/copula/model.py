@@ -242,12 +242,15 @@ class CopulaTabICL(nn.Module):
         mixture_weights: str = "global",
         sigma_jitter: float = 1e-4,
         mixture_means: bool = False,
+        predict_mean: bool = False,
     ) -> None:
         super().__init__()
         if mixture_means and num_components < 2:
             raise ValueError("model.mixture_means needs model.num_components > 1 (one component has no mean)")
         if num_components < 1:
             raise ValueError("model.num_components must be positive")
+        if predict_mean and num_components > 1:
+            raise ValueError("model.predict_mean needs model.num_components == 1 (mixtures use model.mixture_means)")
         if mixture_weights not in {"global", "context"}:
             raise ValueError("model.mixture_weights must be global or context")
         self.num_components = num_components
@@ -264,14 +267,19 @@ class CopulaTabICL(nn.Module):
         self.feature_dim = in_features
         self.correlation_parametrization = correlation_parametrization
 
-        # Copula head: r columns for W, plus one for s unless tanhnorm.
+        # Copula head: r columns for W, plus one for s unless tanhnorm, plus a last column m
+        # (the per-query z-space mean) when predict_mean.
+        self.predict_mean = predict_mean
         head_out_dim = rank if correlation_parametrization in _NO_SCALAR_COLUMN else rank + 1
         # Optional last column: the component mean mu_k at each query point.
         self.mean_column = head_out_dim
-        head_out_dim += int(mixture_means)
+        head_out_dim += int(mixture_means) + int(predict_mean)
         self.copula_head = nn.Linear(in_features, num_components * head_out_dim)
         nn.init.normal_(self.copula_head.weight, std=0.02)
         nn.init.zeros_(self.copula_head.bias)
+        if predict_mean:
+            # Start at the zero-mean model: m = 0 at step 0.
+            nn.init.zeros_(self.copula_head.weight[-1])
 
         if num_components > 1:
             if mixture_weights == "context":
@@ -296,7 +304,12 @@ class CopulaTabICL(nn.Module):
         return self.context_gate(x, z, mask.bool())
 
     def forward(self, batch: dict[str, Tensor], *, mixture_logits: Tensor | None = None) -> dict[str, Tensor]:
-        """Keep the legacy K=1 outputs. For K>1 insert a component axis and add logits."""
+        """Keep the legacy K=1 outputs. For K>1 insert a component axis and add logits.
+
+        K=1 returns W: (B, N_max, r), plus s: (B, N_max) unless the parametrization is
+        "tanhnorm", plus lam for "sparse_covnorm", plus m: (B, N_max) when predict_mean
+        (z_test ~ N(m, R)).
+        """
         x_train = batch["x_train"]  # (B, P_max, d_x)
         x_test = batch["x_test"]  # (B, N_max, d_x)
         z_train = batch["z_train"]  # (B, P_max) — Z-space context labels
@@ -319,6 +332,8 @@ class CopulaTabICL(nn.Module):
             out["s"] = head_out[..., self.rank]  # (B, N_max)
         if self.mixture_means:
             out["mixture_means"] = head_out[..., self.mean_column]  # (B, K, N_max)
+        if self.predict_mean:
+            out["m"] = head_out[..., self.mean_column]  # (B, N_max)
         if self.correlation_parametrization == "sparse_covnorm":
             out["lam"] = self.sparse_lambda_raw
         return out
@@ -345,6 +360,7 @@ def build_copula_transformer(cfg: DictConfig) -> CopulaTabICL:
         mixture_weights=str(cfg.model.get("mixture_weights", "global")),
         sigma_jitter=float(cfg.model.get("sigma_jitter", 1e-4)),
         mixture_means=bool(cfg.model.get("mixture_means", False)),
+        predict_mean=bool(cfg.model.get("predict_mean", False)),
     )
 
     lora_cfg = cfg.get("lora", {})
