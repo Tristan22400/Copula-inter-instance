@@ -23,6 +23,7 @@ from eval.baselines.classical import (
     eval_baselines_episode,
     load_baseline_cache,
     save_baseline_cache,
+    save_baseline_entry,
 )
 from eval.baselines.prefit import (
     _pool_decode_tensors,
@@ -436,6 +437,41 @@ def test_baseline_cache_round_trip(tiny_episode: dict[str, torch.Tensor], tmp_pa
         patience_per_ep=2,
     )
     assert load_baseline_cache(cache_path, other_fingerprint) == {}
+
+
+def test_real_data_cache_ignores_generator_config_and_pit_marginal(tmp_path: Path) -> None:
+    """An ERA5 entry is reused across data_cfg and PIT-marginal changes, not across fitting changes or for synthetic runs."""
+    cache_path = str(tmp_path / "baseline_cache.pt")
+    era5 = {"corpus_dir": "/corpus", "grid_size": 24, "n_context": 30, "standardize_y": True}
+    # As written before dbcca6d: the PIT marginal recorded, under the generator defaults of the day.
+    stored = {
+        "algo_version": 4,
+        "data_cfg": {"split_mode_probs": {"random": 1.0}},
+        "icl_rank": 128,
+        "n_steps_mle": 1000,
+        "era5": {**era5, "pit_k_folds": 10, "pit_marginal": "tabicl", "pit_marginal_identity": {"amp": False}},
+    }
+    key = episode_cache_key(live_generate=False, dataset_dir=None, seed=42, ep_i=0, source="era5")
+    save_baseline_entry(cache_path, stored, key, {"nlls": {}, "y_nlls": {}})
+
+    current = {
+        "algo_version": 4,
+        "data_cfg": {"split_mode_probs": {"random": 0.25}},
+        "icl_rank": 128,
+        "n_steps_mle": 1000,
+        "era5": dict(era5),
+    }
+    assert key in load_baseline_cache(cache_path, current)
+    # A fitting setting or the episode geometry still invalidates the entry.
+    assert load_baseline_cache(cache_path, {**current, "n_steps_mle": 999}) == {}
+    assert load_baseline_cache(cache_path, {**current, "icl_rank": 32}) == {}
+    assert load_baseline_cache(cache_path, {**current, "era5": {**era5, "grid_size": 16}}) == {}
+
+    # Synthetic fingerprints still compare data_cfg: there it decides the episodes.
+    synthetic = {key: value for key, value in stored.items() if key != "era5"}
+    save_baseline_entry(cache_path, synthetic, "live:seed42:idx0", {"nlls": {}, "y_nlls": {}})
+    synthetic_now = {key: value for key, value in current.items() if key != "era5"}
+    assert "live:seed42:idx0" not in load_baseline_cache(cache_path, synthetic_now)
 
 
 def test_failed_baseline_fit_still_yields_nan_parts_dict(

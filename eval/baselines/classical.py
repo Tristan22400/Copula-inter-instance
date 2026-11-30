@@ -33,7 +33,7 @@ import copy
 import hashlib
 import math
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -59,6 +59,7 @@ __all__ = [
     "eval_baselines_episode",
     "baseline_fingerprint",
     "episode_cache_key",
+    "fingerprints_match",
     "load_baseline_cache",
     "save_baseline_cache",
     "save_baseline_entry",
@@ -727,10 +728,41 @@ def save_baseline_entry(path: str, fingerprint: dict, cache_key: str, entry: dic
     atomic_torch_save({"fingerprint": fingerprint, "cache_key": cache_key, "entry": entry}, dest)
 
 
+# Fields of a real-data fingerprint ("era5" / "real" sub-dict) that never reach the fits: the PIT
+# marginal only enters the z-space NLLs, which are rescored from the cached correlations on every
+# run (dbcca6d). Entries written before that commit still record them.
+_REAL_DATA_PIT_KEYS = ("pit_k_folds", "pit_marginal", "pit_marginal_identity")
+
+
+def _comparable_fingerprint(fingerprint: Any) -> Any:
+    """The part of a fingerprint that decides whether cached fits can be reused.
+
+    A real-data fit (ERA5, real benchmarks) depends on the episode, which comes from the corpus and
+    is checked against the stored targets, and on the fitting settings. The synthetic generator
+    config (data_cfg) and the PIT marginal do not enter it, so they are left out of the comparison.
+    Synthetic fingerprints compare as written.
+    """
+    if not isinstance(fingerprint, dict):
+        return fingerprint
+    real_keys = [key for key in ("era5", "real") if isinstance(fingerprint.get(key), dict)]
+    if not real_keys:
+        return fingerprint
+    out = {key: value for key, value in fingerprint.items() if key != "data_cfg"}
+    for key in real_keys:
+        out[key] = {k: v for k, v in fingerprint[key].items() if k not in _REAL_DATA_PIT_KEYS}
+    return out
+
+
+def fingerprints_match(stored: Any, current: dict) -> bool:
+    """Whether a cache entry written under fingerprint stored can serve a run with fingerprint current."""
+    return _comparable_fingerprint(stored) == _comparable_fingerprint(current)
+
+
 def load_baseline_cache(path: str, fingerprint: dict) -> dict[str, dict]:
     """Load {episode_key: entry} from the per-episode shards and the legacy single file, keeping fingerprint matches.
 
-    Shards win over the legacy file; unreadable shards are skipped.
+    Fingerprints are compared by fingerprints_match. Shards win over the legacy file; unreadable
+    shards are skipped.
     """
     entries: dict[str, dict] = {}
     n_stale = 0
@@ -738,7 +770,7 @@ def load_baseline_cache(path: str, fingerprint: dict) -> dict[str, dict]:
     if os.path.exists(path):
         try:
             blob = torch.load(path, map_location="cpu", weights_only=False)
-            if blob.get("fingerprint") == fingerprint:
+            if fingerprints_match(blob.get("fingerprint"), fingerprint):
                 entries.update(blob.get("entries", {}))
                 print(f"  [baseline_cache] loaded {len(entries)} episode(s) from {path}")
             else:
@@ -757,7 +789,7 @@ def load_baseline_cache(path: str, fingerprint: dict) -> dict[str, dict]:
             except Exception as exc:
                 print(f"  [baseline_cache] shard {fn} unreadable ({exc}) — will refit it")
                 continue
-            if blob.get("fingerprint") != fingerprint:
+            if not fingerprints_match(blob.get("fingerprint"), fingerprint):
                 n_stale += 1
                 continue
             entries[blob["cache_key"]] = blob["entry"]
