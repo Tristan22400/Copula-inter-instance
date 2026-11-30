@@ -345,9 +345,11 @@ def test_gp_analytical_posterior_eig_floor_scale_invariant() -> None:
 def test_gp_analytical_posterior_eig_floor_nugget_bound() -> None:
     """The eigenvalue floor is never below the nugget (small-scale Sigma_post, alpha2=1e-2).
 
-    Sigma_post's least eigenvalue is the nugget in exact arithmetic. Two
-    identical test points and the float32 cached factor that real episodes
-    carry (_L_ff, _alpha) put the measured one just below it.
+    Two identical test points make Sigma_post's least eigenvalue the nugget in
+    exact arithmetic, so the test sits on the floor. Whether rounding lands it
+    just below (repaired) or just above (kept) depends on the float path (the
+    kernels are float64 since the exact-posterior fix), so the test checks the
+    setup reaches the floor and the post-repair bound, not whether repair fired.
     """
     task = _near_duplicate_rbf_task(alpha2=1e-2)
     task["x_norm_test"] = torch.tensor([[0.5], [0.5], [-0.7]])
@@ -358,11 +360,9 @@ def test_gp_analytical_posterior_eig_floor_nugget_bound() -> None:
     task["_alpha"] = torch.cholesky_solve(task["y_train"].double().unsqueeze(-1), L_ff).squeeze(-1).float()
     post = gp_analytical_posterior(task)
 
-    assert post["min_eig"] < 1e-4, (
-        "test construction should produce a measured eigenvalue below the "
-        "mathematically-guaranteed nugget floor (a numerical artifact)"
+    assert post["min_eig"] == pytest.approx(nugget, rel=1e-6), (
+        "the duplicate test points should put the least eigenvalue on the nugget"
     )
-    assert post["repaired"], "nugget floor should have fired even though Sigma_post's own scale is tiny"
 
     Sigma_post = post["Sigma_post"].double()
     repaired_min_eig = torch.linalg.eigvalsh(Sigma_post).min().item()
