@@ -345,8 +345,14 @@ def _prefit_baselines_parallel(
     cache_path: str | None,
     fingerprint: dict,
     fitted: dict,
+    task: Callable[[tuple], tuple] | None = None,
 ) -> None:
-    """Fit the pending episodes across a process pool, storing each result in fitted (and in cache_path unless None) as it completes."""
+    """Fit the pending episodes across a process pool, storing each result in fitted (and in cache_path unless None) as it completes.
+
+    task is the picklable worker, (cache_key, encoded ep, fit_seed, fit_kwargs) -> (cache_key, encoded
+    entry | None, error | None); the classical baselines' _fit_baselines_task by default.
+    """
+    worker = _fit_baselines_task if task is None else task
     total = len(pending)
     done = 0
     failures = 0
@@ -357,7 +363,7 @@ def _prefit_baselines_parallel(
     payloads = ((key, _pool_encode_tensors(ep), fit_seed, fit_kwargs) for key, fit_seed, ep in pending)
 
     with ctx.Pool(processes=n_workers) as pool:
-        for cache_key, result, err in pool.imap_unordered(_fit_baselines_task, payloads):
+        for cache_key, result, err in pool.imap_unordered(worker, payloads):
             done += 1
             if err is not None:
                 failures += 1

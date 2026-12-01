@@ -93,3 +93,21 @@ def resolve_marginal_checkpoint(name_or_path: str) -> str:
         return os.path.join(_CHECKPOINTS_ROOT, entry["dir"], entry["filename"])
     step = int(step_str) if step_str else entry["default_step"]
     return os.path.join(_CHECKPOINTS_ROOT, entry["dir"], f"step_{step:07d}.pt")
+
+
+# Neural-process baselines (copula_inter.train_np): TransformerNP checkpoints scored by
+# eval_checkpoint's neural_process.ckpts, kept separate from the copula and marginal families.
+# name -> {dir, default_step, label}; dir is relative to checkpoints/.
+NP_FAMILIES: dict[str, dict[str, Any]] = {}
+
+
+def resolve_np_checkpoint(name_or_path: str) -> str:
+    """Resolve an NP checkpoint token: an existing path (or *.pt) unchanged, else "family[:step]" of NP_FAMILIES."""
+    if os.path.exists(name_or_path) or name_or_path.endswith(".pt") or os.sep in name_or_path:
+        return name_or_path
+    family, _, step_str = name_or_path.partition(":")
+    if family not in NP_FAMILIES:
+        raise ValueError(f"Unknown NP checkpoint family '{family}' (NP_FAMILIES: {sorted(NP_FAMILIES)}).")
+    entry = NP_FAMILIES[family]
+    step = int(step_str) if step_str else entry["default_step"]
+    return os.path.join(_CHECKPOINTS_ROOT, entry["dir"], f"step_{step:07d}.pt")

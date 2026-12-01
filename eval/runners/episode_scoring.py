@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Iterator
 
 import numpy as np
@@ -65,6 +65,7 @@ from eval.baselines.classical import (
     expected_baseline_keys,
     save_baseline_entry,
 )
+from eval.baselines.extra import np_episode_rows
 from eval.results import (
     NAN_PARTS as _NAN_PARTS,
 )
@@ -324,6 +325,8 @@ class _EvalContext:
     # Baseline cache path, or None when caching is off.
     baseline_cache: str | None
     fingerprint: dict
+    # Amortized neural-process baselines, {"np_<label>": model} (eval/baselines/extra.py).
+    np_models: dict[str, Any] = field(default_factory=dict)
 
 
 def _prefit_baselines(ctx: _EvalContext, episode_plan: list[_PlannedEpisode], cache_entries: dict) -> dict[str, dict]:
@@ -826,11 +829,27 @@ def _score_episode(
     ep_i: int,
     fit_seed: int,
     baselines: _BaselineResults,
+    extra: _BaselineResults | None = None,
 ) -> _EpisodeScore:
-    """Score one episode: the ICL model, the oracle and every baseline, then the nested-CV best baseline."""
+    """Score one episode: the ICL model, the oracle and every baseline, then the nested-CV best baseline.
+
+    extra: the optional statistical rows (eval/baselines/extra.py), fitted like the classical ones on
+    ep's y. They and the neural-process rows (ctx.np_models) join every table but not the
+    nested-CV best-of-baselines selection or the plug-in rows.
+    """
     spec, device = ctx.spec, ctx.device
     marginal_pit = _episode_marginal_pit(ctx, ep, ep_i)
     _add_autoregressive_log_pdf(ctx, ep, local_i, ep_i)
+    ext_nlls: dict[str, float] = dict(extra[0]) if extra is not None else {}
+    ext_R: dict[str, Tensor] = dict(extra[1]) if extra is not None else {}
+    ext_y: dict[str, dict[str, float]] = dict(extra[2]) if extra is not None else {}
+    np_models = getattr(ctx, "np_models", None)
+    if np_models:
+        np_nlls, np_R, np_y = np_episode_rows(np_models, ep, device)
+        ext_nlls, ext_R, ext_y = {**ext_nlls, **np_nlls}, {**ext_R, **np_R}, {**ext_y, **np_y}
+    # Fitted on ep's (possibly standardized) y like the classical rows: same shift to raw nats.
+    ext_nlls, ext_R, ext_y = _baselines_in_raw_nats(ep, (ext_nlls, ext_R, ext_y))
+    ext_R = {k: v.to(device) for k, v in ext_R.items()}
     # Shift the standardized-y baseline rows to raw nats before adding the zero-mean GP
     # rows, which are scored on marginal_pit and already in raw nats.
     baselines = _baselines_in_raw_nats(ep, baselines)
@@ -848,7 +867,7 @@ def _score_episode(
     R_scored = {**baseline_R, **icl_R, **({"oracle": R_oracle} if R_oracle is not None else {})}
     attainable_rows, efficiency = _attainable_rows(ctx, ep, ep_i, marginal_pit, R_scored, {**baseline_nlls, **icl_nlls})
     total_nlls = _total_nll_rows(
-        ep, {**baseline_y_nlls, **plugin_rows, **attainable_rows}, icl_y_parts, y_space_nlls, marginal_pit
+        ep, {**baseline_y_nlls, **ext_y, **plugin_rows, **attainable_rows}, icl_y_parts, y_space_nlls, marginal_pit
     )
     meta = {
         "ep_i": ep_i,
@@ -865,8 +884,8 @@ def _score_episode(
         meta["episode"] = ep["real_meta"]
         # The marginal-calibration gate reads these.
         meta["z_test"] = [float(z) for z in ep["z_test"].tolist()]
-    nlls = {**baseline_nlls, **icl_nlls}
-    R_dict = {**baseline_R, **icl_R}
+    nlls = {**baseline_nlls, **ext_nlls, **icl_nlls}
+    R_dict = {**baseline_R, **ext_R, **icl_R}
 
     # Best fitted baseline per episode, selected by nested CV over the test points.
     holdout_seed = (spec.seed * 1_000_003 + ep_i) % (2**31 - 1)

@@ -1,0 +1,134 @@
+"""Optional eval baselines: statistical fits, their isolated caches, and the table rows."""
+
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+from typing import Any, NamedTuple
+
+import pytest
+import torch
+
+import eval.baselines.extra as extra
+from eval.baselines.statistical import STAT_METHODS, _mvt_logpdf, _sinh_arcsinh, fit_statistical_baseline
+from eval.runners.eval_tables import _extra_rows_total, _extra_rows_z
+
+
+def _gp_episode(P: int = 40, N: int = 20, d: int = 2, seed: int = 0, warp: bool = False) -> dict[str, torch.Tensor]:
+    g = torch.Generator().manual_seed(seed)
+    X = torch.randn(P + N, d, generator=g, dtype=torch.float64)
+    D2 = torch.cdist(X, X).square()
+    K = torch.exp(-0.5 * D2 / 0.8**2) + 1e-2 * torch.eye(P + N, dtype=torch.float64)
+    y = torch.linalg.cholesky(K) @ torch.randn(P + N, generator=g, dtype=torch.float64)
+    if warp:
+        y = torch.exp(1.2 * y)
+    return {
+        "x_norm_train": X[:P].float(),
+        "y_train": y[:P].float(),
+        "x_norm_test": X[P:].float(),
+        "y_test": y[P:].float(),
+        "z_test": torch.randn(N, generator=g),
+    }
+
+
+@pytest.mark.parametrize("method", STAT_METHODS)
+def test_statistical_method_scores(method: str) -> None:
+    ep = _gp_episode()
+    res = fit_statistical_baseline(
+        method, ep["x_norm_train"], ep["y_train"], ep["x_norm_test"], ep["y_test"], n_restarts=1, max_iter=60
+    )
+    parts = res["y_nll"]
+    assert all(math.isfinite(parts[k]) for k in ("total", "marginal", "copula"))
+    assert parts["total"] == pytest.approx(parts["marginal"] + parts["copula"])
+    # Smooth GP data: every method must beat an independent Gaussian on the context moments.
+    yq, yc = ep["y_test"].double(), ep["y_train"].double()
+    indep = -torch.distributions.Normal(yc.mean(), yc.std()).log_prob(yq).mean()
+    assert parts["total"] < float(indep) - 0.3
+    if method in ("kriging_reml", "warped_gp"):
+        R = res["R"]
+        torch.testing.assert_close(torch.diagonal(R), torch.ones(R.shape[0]), atol=1e-5, rtol=0)
+    else:
+        assert "R" not in res
+
+
+def test_warped_gp_beats_kriging_on_lognormal_field() -> None:
+    ep = _gp_episode(P=80, N=40, seed=3, warp=True)
+    args = (ep["x_norm_train"], ep["y_train"], ep["x_norm_test"], ep["y_test"])
+    warped = fit_statistical_baseline("warped_gp", *args, n_restarts=2, max_iter=100)["y_nll"]["total"]
+    krig = fit_statistical_baseline("kriging_reml", *args, n_restarts=2, max_iter=100)["y_nll"]["total"]
+    assert warped < krig
+
+
+def test_mvt_density_integrates_to_one() -> None:
+    grid = torch.linspace(-60.0, 60.0, 200001, dtype=torch.float64)
+    S = torch.tensor([[2.0]], dtype=torch.float64)
+    nu = torch.tensor(3.5, dtype=torch.float64)
+    lp = torch.stack([_mvt_logpdf(g.reshape(1), S, nu)[0] for g in grid[::50]])
+    mass = torch.trapezoid(lp.exp(), grid[::50])
+    assert abs(float(mass) - 1.0) < 2e-3
+
+
+def test_sinh_arcsinh_logdet() -> None:
+    w = torch.tensor([0.3, -0.2, -0.5, 0.4], dtype=torch.float64)
+    y = torch.linspace(-5, 5, 101, dtype=torch.float64).requires_grad_(True)
+    g, logdet = _sinh_arcsinh(y, w)
+    (grad,) = torch.autograd.grad(g.sum(), y)
+    assert bool((grad > 0).all())
+    torch.testing.assert_close(torch.log(grad), logdet)
+
+
+class _Planned(NamedTuple):
+    local_i: int
+    ep_i: int
+    cache_key: str
+    ep: dict
+    fit_seed: int
+
+
+def test_extra_cache_is_isolated_and_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    real_fit = extra.fit_extra_entry
+
+    def counting_fit(
+        ep: dict, method: str, fit_seed: int, n_restarts: int, max_iter: int, prior_cfg: dict | None = None
+    ) -> dict:
+        calls.append(method)
+        return real_fit(ep, method, fit_seed, n_restarts, max_iter, prior_cfg)
+
+    monkeypatch.setattr(extra, "fit_extra_entry", counting_fit)
+    plan = [_Planned(i, i, f"live:seed42:idx{i}", _gp_episode(P=20, N=10, seed=i), 7 + i) for i in range(2)]
+    base_cache = str(tmp_path / "baseline_cache.pt")
+    base_fp: dict[str, Any] = {"data_cfg": {"a": 1}, "seed": 42, "live_generate": True, "n_steps_mle": 1000}
+    kw: dict[str, Any] = dict(n_restarts=1, max_iter=30, n_workers=1)
+
+    out = extra.prefit_extra_baselines(["kriging_reml"], plan, base_cache, base_fp, **kw)
+    assert calls == ["kriging_reml", "kriging_reml"]
+    assert set(out["kriging_reml"]) == {p.cache_key for p in plan}
+    # Only the method's own shard directory is written; the classical cache is untouched.
+    assert sorted(os.listdir(tmp_path)) == ["baseline_cache.pt.extra-kriging_reml.d"]
+
+    # A classical fitting setting changes: the extra cache is still valid (nothing refitted).
+    calls.clear()
+    fp2 = {**base_fp, "n_steps_mle": 2000}
+    out2 = extra.prefit_extra_baselines(["kriging_reml", "tprocess"], plan, base_cache, fp2, **kw)
+    assert calls == ["tprocess", "tprocess"]
+    for key in out["kriging_reml"]:
+        assert out2["kriging_reml"][key]["y_nlls"] == out["kriging_reml"][key]["y_nlls"]
+
+    # A different episode stream (seed) is refitted.
+    calls.clear()
+    extra.prefit_extra_baselines(["kriging_reml"], plan, base_cache, {**base_fp, "seed": 1}, **kw)
+    assert calls == ["kriging_reml", "kriging_reml"]
+
+    nlls, R, y = extra.extra_episode_rows(out2, plan[0].cache_key, plan[0].ep)
+    assert set(y) == {"kriging_reml", "tprocess"}
+    assert set(nlls) == set(R) == {"kriging_reml"}
+
+
+def test_extra_rows_in_tables() -> None:
+    z_rows = [{"icl": 0.1, "kriging_reml": 0.2, "tprocess": float("nan"), "np_gnp": 0.3}]
+    assert [k for k, _ in _extra_rows_z(z_rows)] == ["kriging_reml", "np_gnp"]
+    nan3 = {"total": float("nan"), "marginal": float("nan"), "copula": float("nan")}
+    t_rows = [{"icl": nan3, "tprocess": {"total": 1.0, "marginal": 1.0, "copula": 0.0}, "np_ar": nan3}]
+    assert [k for k, _ in _extra_rows_total(t_rows)] == ["tprocess", "np_ar"]
