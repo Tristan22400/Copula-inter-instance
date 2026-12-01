@@ -781,6 +781,54 @@ It runs on the GPU, batched over `era5.pit_batch` episodes; measured at about
 It is TabICL-only: the other backends have no one-query-at-a-time entry point
 and raise an error rather than silently dropping the row.
 
+### Statistical and neural-process baselines
+
+Two optional groups of rows, off by default. They join the z-space table (when the method's
+copula is Gaussian), the TOTAL table and both rank tables, but not the nested-CV
+best-of-baselines selection.
+
+```bash
+python -m eval.runners.eval_checkpoint ckpt=<ckpt> 'baselines.extra=[kriging_reml,warped_gp,tprocess,gp_bayes_is]'
+python -m eval.runners.eval_checkpoint ckpt=<ckpt> 'neural_process.ckpts=["gnp=<np ckpt>","gcnp=<np ckpt>"]'
+./scripts/eval_extra_baselines.sh varshape_rbf 'neural_process.ckpts=["gnp=<np ckpt>"]'   # a standard protocol
+```
+
+| Row | Model (eval/baselines/statistical.py) | R? |
+|---|---|---|
+| `kriging_reml` | Universal kriging: linear trend in the features (constant when P < 3(d+1)) + ARD Matern/RBF + nugget, REML, trend uncertainty propagated | yes |
+| `warped_gp` | Trans-Gaussian kriging: GP on g(y), g two stacked sinh-arcsinh maps | yes |
+| `tprocess` | Student-t process, closed-form multivariate-t predictive | no |
+| `gp_bayes_is` | GP predictive mixed over importance-sampled hyperparameters (MAP + Laplace proposal) | no |
+
+Each statistical method picks its kernel among Matern 1/2, 3/2, 5/2 and RBF on the context
+objective and uses the classical GP-MLE hyperpriors. It is cached in its own directory,
+`<baselines.extra_cache or baselines.cache>.extra-<method>.d`, keyed on the episode identity and
+its own settings: turning a method on, or adding one, refits nothing already cached.
+`baselines.cache_readonly=true` reads the classical cache without adding shards to it;
+`scripts/eval_extra_baselines.sh` uses it to score the standard protocols
+(`gp_posterior_full_linear/varshape_*`, ERA5 `tabiclv2_prior_era5/ft-tabicl-25k`) from another
+task's cache and writes under `eval/results/extra-baselines/<protocol>/`.
+
+`neural_process.ckpts` takes `<label>=<ckpt>` tokens (a path, or an `NP_FAMILIES` name[:step]);
+each gives a row `np_<label>`. Train them with:
+
+```bash
+python -m copula_inter.train_np neural_process.head=lowrank      # Gaussian NP, y_Q ~ N(mu, diag(d) + L L^T)
+python -m copula_inter.train_np neural_process.head=gcnp         # Gaussian copula NP, spline marginals
+python -m copula_inter.train_np neural_process.head=diag         # TNP-D
+python -m copula_inter.train_np neural_process.head=ar_spline    # TNP-A, spline-flow conditionals
+python -m copula_inter.train_np experiment=finetune_era5 np_training.init_ckpt=<np ckpt> \
+    np_training.steps=10000 np_training.lr=1e-4 training.ckpt_dir=checkpoints/<run>_era5ft \
+    era5_live.corpus_dir=<main checkout>/eval/data/cache/era5_global_train
+oarsub -S "./scripts/train_np.sh neural_process.head=gcnp wandb.name=np_gcnp_gp"
+```
+
+`conf/train_np.yaml` composes `conf/config.yaml` with the plain GP prior generated live
+(`experiment=gp`, `data.z_train_source=y_train`: no marginal model), so the NPs see the
+episodes the copula model trains on. Live GP generation is CPU-bound: a job with 8 cores per
+GPU spends most of each step waiting for data, one with 40+ runs at about 30-50 ms/step
+(dim 256, depth 6, batch 32). Runs log to the wandb project `copula-inter-np`.
+
 ### Real-world tabular benchmarks
 
 ```bash

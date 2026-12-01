@@ -753,24 +753,29 @@ def _comparable_fingerprint(fingerprint: Any) -> Any:
     return out
 
 
-def _restrict_to_stored(current: Any, stored: Any) -> Any:
-    """current without the dict keys (at any depth) that stored lacks."""
-    if not isinstance(current, dict) or not isinstance(stored, dict):
-        return current
-    return {k: _restrict_to_stored(v, stored[k]) for k, v in current.items() if k in stored}
+def _common_keys(a: Any, b: Any) -> tuple[Any, Any]:
+    """a and b restricted, at every depth, to the dict keys both have."""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return a, b
+    keys = [k for k in a if k in b]
+    pairs = {k: _common_keys(a[k], b[k]) for k in keys}
+    return {k: v[0] for k, v in pairs.items()}, {k: v[1] for k, v in pairs.items()}
 
 
 def fingerprints_match(stored: Any, current: dict) -> bool:
     """Whether a cache entry written under fingerprint stored can serve a run with fingerprint current.
 
-    Generator settings added to the data config after an entry was written (keys of the current
-    data_cfg that the stored one lacks) do not invalidate it: a new key enters with the default that
-    keeps the old generator, and each entry's targets are checked against the episode anyway
-    (prefit._valid_cached_entry). A value that differs in a key both record still invalidates it.
+    The generator config (data_cfg) is compared on the keys both fingerprints record: a setting
+    added to the config after an entry was written, or removed since, does not invalidate it
+    (a key enters, and leaves, at the value that keeps the generator as it was). Every entry's
+    targets are still checked against the episode (prefit._valid_cached_entry), so a generator
+    that does change its episodes refits them. A value that differs in a shared key invalidates.
     """
     stored_c, current_c = _comparable_fingerprint(stored), _comparable_fingerprint(current)
     if isinstance(stored_c, dict) and isinstance(stored_c.get("data_cfg"), dict) and "data_cfg" in current_c:
-        current_c = {**current_c, "data_cfg": _restrict_to_stored(current_c["data_cfg"], stored_c["data_cfg"])}
+        s_cfg, c_cfg = _common_keys(stored_c["data_cfg"], current_c["data_cfg"])
+        stored_c = {**stored_c, "data_cfg": s_cfg}
+        current_c = {**current_c, "data_cfg": c_cfg}
     return bool(stored_c == current_c)
 
 
