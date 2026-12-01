@@ -236,10 +236,15 @@ class BaselineSpec:
     cache: str | None = "./baseline_cache.pt"
     # Refit every baseline (and rescore every episode) even when a cache entry matches.
     refresh: bool = False
+    # Read the cache above but never write to it (fits it lacks are kept in memory): for scoring
+    # against another task's cache without modifying it.
+    cache_readonly: bool = False
     # Optional statistical baselines (eval/baselines/statistical.py STAT_METHODS), each cached in
     # its own <cache>.extra-<method>.d beside the classical cache, which they never touch.
     extra: list[str] = field(default_factory=list)
     # L-BFGS restarts per kernel family and iterations per restart of those fits.
+    # Base path of those per-method caches (<extra_cache>.extra-<method>.d); null: the cache above.
+    extra_cache: str | None = None
     extra_restarts: int = 3
     extra_max_iter: int = 200
 

@@ -327,6 +327,8 @@ class _EvalContext:
     fingerprint: dict
     # Amortized neural-process baselines, {"np_<label>": model} (eval/baselines/extra.py).
     np_models: dict[str, Any] = field(default_factory=dict)
+    # False with baselines.cache_readonly: cached fits are read, new fits are kept in memory only.
+    cache_writable: bool = True
 
 
 def _prefit_baselines(ctx: _EvalContext, episode_plan: list[_PlannedEpisode], cache_entries: dict) -> dict[str, dict]:
@@ -358,7 +360,7 @@ def _prefit_baselines(ctx: _EvalContext, episode_plan: list[_PlannedEpisode], ca
             pending,
             ctx.fit_kwargs,
             n_workers,
-            ctx.baseline_cache,
+            ctx.baseline_cache if getattr(ctx, "cache_writable", True) else None,
             ctx.fingerprint,
             fitted,
         )
@@ -387,7 +389,7 @@ def _episode_baselines(
             **ctx.fit_kwargs,
         )
     baseline_R = {k: v.to(device) for k, v in baseline_R.items()}
-    if ctx.baseline_cache is not None:
+    if ctx.baseline_cache is not None and getattr(ctx, "cache_writable", True):
         save_baseline_entry(
             ctx.baseline_cache,
             ctx.fingerprint,

@@ -441,6 +441,7 @@ def run_evaluation(spec: EvalSpec) -> None:
         ),
         baseline_cache=baseline_cache,
         fingerprint=fingerprint,
+        cache_writable=not spec.baselines.cache_readonly,
     )
     episode_plan = _plan_episodes(
         spec,
@@ -457,7 +458,7 @@ def run_evaluation(spec: EvalSpec) -> None:
         prefit_extra_baselines(
             list(spec.baselines.extra),
             episode_plan,
-            baseline_cache,
+            spec.baselines.extra_cache if spec.baselines.extra_cache is not None else baseline_cache,
             fingerprint,
             n_restarts=spec.baselines.extra_restarts,
             max_iter=spec.baselines.extra_max_iter,
