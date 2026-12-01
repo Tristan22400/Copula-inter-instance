@@ -98,7 +98,22 @@ def resolve_marginal_checkpoint(name_or_path: str) -> str:
 # Neural-process baselines (copula_inter.train_np): TransformerNP checkpoints scored by
 # eval_checkpoint's neural_process.ckpts, kept separate from the copula and marginal families.
 # name -> {dir, default_step, label}; dir is relative to checkpoints/.
-NP_FAMILIES: dict[str, dict[str, Any]] = {}
+NP_FAMILIES: dict[str, dict[str, Any]] = {
+    # GP prior generated live (conf/train_np.yaml), dim 256, depth 6, 200k steps, batch 32.
+    "np-tnpd-gp": {"dir": "extra-baselines/np_diag_gp", "default_step": 200000, "label": "TNP-D (GP prior)"},
+    "np-tnpa-gp": {
+        "dir": "extra-baselines/np_ar_spline_gp",
+        "default_step": 200000,
+        "label": "TNP-A, spline flow (GP prior)",
+    },
+    # The above, fine-tuned 10k steps on live ERA5 episodes (1990-2022 corpus).
+    "np-tnpd-era5ft": {"dir": "extra-baselines/np_diag_era5ft", "default_step": 10000, "label": "TNP-D (ERA5 ft)"},
+    "np-tnpa-era5ft": {
+        "dir": "extra-baselines/np_ar_spline_era5ft",
+        "default_step": 10000,
+        "label": "TNP-A, spline flow (ERA5 ft)",
+    },
+}
 
 
 def resolve_np_checkpoint(name_or_path: str) -> str:
