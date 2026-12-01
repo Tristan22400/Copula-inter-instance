@@ -24,19 +24,15 @@ import torch
 from omegaconf import OmegaConf
 from torch import Tensor
 
-from eval.baselines.extra import (
-    EXTRA_ALGO_VERSIONS,
-    extra_episode_rows,
-    load_np_models,
-    np_fingerprint,
-    prefit_extra_baselines,
-)
+from eval.baselines.extra import extra_episode_rows, is_extra_key, load_np_models, prefit_extra_baselines
 from eval.runners.episode_scoring import (
     _baseline_worker_count,
     _episode_baselines,
     _EvalContext,
     _prefit_baselines,
     _score_episode,
+    optional_rows,
+    with_optional_rows,
 )
 from eval.runners.eval_inputs import (
     _load_episodes,
@@ -127,17 +123,14 @@ def _results_fingerprint(
         "ar_max_context": spec.autoregressive.max_context if spec.autoregressive.enabled else None,
         "ar_n_episodes": spec.autoregressive.n_episodes if spec.autoregressive.enabled else None,
     }
-    # Optional rows, recorded only when on so results caches written without them stay valid.
-    if spec.baselines.extra:
-        fp["extra"] = {
-            "methods": list(spec.baselines.extra),
-            "restarts": spec.baselines.extra_restarts,
-            "max_iter": spec.baselines.extra_max_iter,
-            "versions": {m: EXTRA_ALGO_VERSIONS[m] for m in spec.baselines.extra},
-        }
-    if spec.neural_process.ckpts:
-        fp["neural_process"] = np_fingerprint(list(spec.neural_process.ckpts))
+    # The optional rows (baselines.extra, neural_process.ckpts) are not part of it: cached episodes
+    # are completed with them on reuse (episode_scoring.with_optional_rows).
     return fp
+
+
+def _has_optional_rows(entry: dict) -> bool:
+    """Whether a cached scored episode holds optional rows (dropped when they are no longer requested)."""
+    return any(is_extra_key(k) for k in entry.get("total_nlls", {}))
 
 
 def _baseline_cache_fingerprint(
@@ -413,7 +406,11 @@ def run_evaluation(spec: EvalSpec) -> None:
         if results_cache is not None
         else {}
     )
-    results_entries = _load_results_cache(results_cache, results_fp) if results_cache is not None else {}
+    results_entries = (
+        _load_results_cache(results_cache, results_fp, ignore_keys=("extra", "neural_process"))
+        if results_cache is not None
+        else {}
+    )
     if spec.baselines.refresh:
         # Refitting also rescores.
         results_entries = {}
@@ -499,6 +496,12 @@ def run_evaluation(spec: EvalSpec) -> None:
         want_plot = local_i == spec.output.plot_episode
         res_cached = results_entries.get(str(ep_i)) if results_cache is not None else None
         if res_cached is not None and not want_plot:
+            if extra_fitted or ctx.np_models or _has_optional_rows(res_cached):
+                extra = extra_episode_rows(extra_fitted, cache_key, ep) if extra_fitted else None
+                res_cached = _jsonable(with_optional_rows(res_cached, optional_rows(ctx, ep, extra)))
+                results_entries[str(ep_i)] = res_cached
+                assert results_cache is not None
+                _save_results_cache(results_cache, results_fp, results_entries)
             all_y_space_nlls.append(res_cached["y_space_nlls"])
             all_total_nlls.append(res_cached["total_nlls"])
             all_episode_meta.append(res_cached["meta"])

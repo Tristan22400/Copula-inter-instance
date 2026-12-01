@@ -65,7 +65,7 @@ from eval.baselines.classical import (
     expected_baseline_keys,
     save_baseline_entry,
 )
-from eval.baselines.extra import np_episode_rows
+from eval.baselines.extra import is_extra_key, np_episode_rows
 from eval.results import (
     NAN_PARTS as _NAN_PARTS,
 )
@@ -813,6 +813,32 @@ def _print_episode(
         )
 
 
+def optional_rows(ctx: _EvalContext, ep: dict, extra: _BaselineResults | None) -> _BaselineResults:
+    """The optional rows of one episode in raw nats: the statistical ones (extra) and the NPs (ctx.np_models).
+
+    Both are fitted on ep's (possibly standardized) y like the classical rows, so they get the
+    same shift to raw nats. They depend on nothing else the episode's score computes, so a
+    cached score can be completed with them (eval_checkpoint's results-cache reuse).
+    """
+    ext_nlls: dict[str, float] = dict(extra[0]) if extra is not None else {}
+    ext_R: dict[str, Tensor] = dict(extra[1]) if extra is not None else {}
+    ext_y: dict[str, dict[str, float]] = dict(extra[2]) if extra is not None else {}
+    np_models = getattr(ctx, "np_models", None)
+    if np_models:
+        np_nlls, np_R, np_y = np_episode_rows(np_models, ep, ctx.device)
+        ext_nlls, ext_R, ext_y = {**ext_nlls, **np_nlls}, {**ext_R, **np_R}, {**ext_y, **np_y}
+    ext_nlls, ext_R, ext_y = _baselines_in_raw_nats(ep, (ext_nlls, ext_R, ext_y))
+    return ext_nlls, {k: v.to(ctx.device) for k, v in ext_R.items()}, ext_y
+
+
+def with_optional_rows(cached: dict, rows: _BaselineResults) -> dict:
+    """A cached scored episode whose optional rows are replaced by rows (stale optional rows dropped)."""
+    nlls, _, y = rows
+    keep_n = {k: v for k, v in cached["nlls"].items() if not is_extra_key(k)}
+    keep_t = {k: v for k, v in cached["total_nlls"].items() if not is_extra_key(k)}
+    return {**cached, "nlls": {**keep_n, **nlls}, "total_nlls": {**keep_t, **y}}
+
+
 @dataclass
 class _EpisodeScore:
     nlls: dict[str, float]  # copula NLL per method (shared z_test), incl. best_baseline
@@ -842,16 +868,7 @@ def _score_episode(
     spec, device = ctx.spec, ctx.device
     marginal_pit = _episode_marginal_pit(ctx, ep, ep_i)
     _add_autoregressive_log_pdf(ctx, ep, local_i, ep_i)
-    ext_nlls: dict[str, float] = dict(extra[0]) if extra is not None else {}
-    ext_R: dict[str, Tensor] = dict(extra[1]) if extra is not None else {}
-    ext_y: dict[str, dict[str, float]] = dict(extra[2]) if extra is not None else {}
-    np_models = getattr(ctx, "np_models", None)
-    if np_models:
-        np_nlls, np_R, np_y = np_episode_rows(np_models, ep, device)
-        ext_nlls, ext_R, ext_y = {**ext_nlls, **np_nlls}, {**ext_R, **np_R}, {**ext_y, **np_y}
-    # Fitted on ep's (possibly standardized) y like the classical rows: same shift to raw nats.
-    ext_nlls, ext_R, ext_y = _baselines_in_raw_nats(ep, (ext_nlls, ext_R, ext_y))
-    ext_R = {k: v.to(device) for k, v in ext_R.items()}
+    ext_nlls, ext_R, ext_y = optional_rows(ctx, ep, extra)
     # Shift the standardized-y baseline rows to raw nats before adding the zero-mean GP
     # rows, which are scored on marginal_pit and already in raw nats.
     baselines = _baselines_in_raw_nats(ep, baselines)

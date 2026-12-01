@@ -154,3 +154,30 @@ def test_kriging_with_constant_and_collinear_features() -> None:
     Xq = torch.cat([Xq, torch.zeros(20, 1), 2.0 * Xq[:, :1]], 1)
     res = fit_statistical_baseline("kriging_reml", Xc, ep["y_train"], Xq, ep["y_test"], n_restarts=1, max_iter=60)
     assert math.isfinite(res["y_nll"]["total"])
+
+
+def test_cached_score_gets_fresh_optional_rows() -> None:
+    from eval.runners.episode_scoring import with_optional_rows
+
+    nan3 = {"total": float("nan"), "marginal": float("nan"), "copula": float("nan")}
+    cached = {
+        "nlls": {"icl": 0.1, "np_old": 0.5},
+        "total_nlls": {"icl": {"total": 1.0, "marginal": 1.0, "copula": 0.0}, "np_old": nan3, "tprocess": nan3},
+        "meta": {"ep_i": 3},
+    }
+    rows = ({"np_new": 0.2}, {}, {"np_new": {"total": 0.7, "marginal": 0.8, "copula": -0.1}})
+    out = with_optional_rows(cached, rows)
+    assert set(out["nlls"]) == {"icl", "np_new"}
+    assert set(out["total_nlls"]) == {"icl", "np_new"}
+    assert out["meta"] == {"ep_i": 3}
+    assert cached["total_nlls"].keys() == {"icl", "np_old", "tprocess"}  # not mutated
+
+
+def test_results_cache_ignores_optional_row_settings(tmp_path: Path) -> None:
+    from eval.results import load_results_cache, save_results_cache
+
+    path = str(tmp_path / "r.json")
+    save_results_cache(path, {"seed": 1, "neural_process": ["a"]}, {"0": {"x": 1}})
+    assert load_results_cache(path, {"seed": 1}, ignore_keys=("extra", "neural_process")) == {"0": {"x": 1}}
+    assert load_results_cache(path, {"seed": 2}, ignore_keys=("extra", "neural_process")) == {}
+    assert load_results_cache(path, {"seed": 1}) == {}

@@ -13,7 +13,8 @@ Two kinds, both switched on by eval_checkpoint settings:
     neural_process.ckpts=[<label>=<ckpt>, ...]
         Amortized TransformerNP checkpoints (copula_inter.neural_process), scored on the
         evaluation device; rows are named np_<label>. They depend on a checkpoint, like
-        the icl row, so they enter the results-cache fingerprint, not a baseline cache.
+        the icl row; they are recomputed on every run, also for episodes the results cache
+        already scored (which keep their other rows), so a new NP checkpoint rescores nothing else.
 
 Rows come back as eval_baselines_episode does: (copula NLL vs the shared z_test, R,
 per-point Y-space parts in the episode's y units). Methods without a Gaussian copula
@@ -32,7 +33,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import Tensor
 
-from copula_inter.artifacts import artifact_identity
 from copula_inter.baselines.gp_mle import _DEFAULT_PRIOR_CFG
 from copula_inter.checkpoint_registry import resolve_np_checkpoint
 from eval.baselines.classical import corr_nll_single, load_baseline_cache, save_baseline_entry
@@ -62,7 +62,6 @@ __all__ = [
     "is_extra_key",
     "load_np_models",
     "np_episode_rows",
-    "np_fingerprint",
     "prefit_extra_baselines",
 ]
 
@@ -286,15 +285,6 @@ def load_np_models(tokens: list[str], device: torch.device) -> dict[str, Transfo
         models[key] = model
         print(f"  [neural_process] {key}: head={model.cfg.head} d_max={model.cfg.d_max} from {path}")
     return models
-
-
-def np_fingerprint(tokens: list[str]) -> list[dict]:
-    """Results-cache identity of the NP checkpoints (label and file identity)."""
-    out = []
-    for token in tokens:
-        label, ckpt = _parse_np_token(token)
-        out.append({"label": label, "identity": artifact_identity(os.path.abspath(resolve_np_checkpoint(ckpt)))})
-    return out
 
 
 @torch.no_grad()
