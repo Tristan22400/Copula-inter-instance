@@ -233,10 +233,22 @@ def _result(total: Tensor, marginal: Tensor, n: int, log_scale: float, R: Tensor
 # --------------------------------------------------------------------------- methods
 
 
-def _trend_basis(X: Tensor, P: int) -> Tensor:
-    """[1, X] when the context supports a linear trend (P >= 3 (d + 1)), else [1]."""
-    ones = torch.ones(X.shape[0], 1, dtype=X.dtype, device=X.device)
-    return torch.cat([ones, X], 1) if P >= 3 * (X.shape[1] + 1) else ones
+def _trend_basis(Xc: Tensor, Xq: Tensor) -> tuple[Tensor, Tensor]:
+    """Trend design matrices (H_c, H_q): [1, X] when P >= 3 (d + 1), else [1].
+
+    [1, X] is projected onto the right singular vectors of H_c with a non-negligible singular
+    value: features constant over the context (an all-ocean land-sea mask, say) or collinear
+    with others would make H_c^T K^-1 H_c singular; the projection spans the same trend.
+    """
+    P, d = Xc.shape
+    if P < 3 * (d + 1):
+        return torch.ones(P, 1, dtype=Xc.dtype), torch.ones(Xq.shape[0], 1, dtype=Xq.dtype)
+    Hc = torch.cat([torch.ones(P, 1, dtype=Xc.dtype), Xc], 1)
+    Hq = torch.cat([torch.ones(Xq.shape[0], 1, dtype=Xq.dtype), Xq], 1)
+    _, S, Vh = torch.linalg.svd(Hc, full_matrices=False)
+    keep = S > 1e-6 * S[0]
+    V = Vh[keep].T
+    return Hc @ V, Hq @ V
 
 
 def _kriging_reml(
@@ -250,7 +262,7 @@ def _kriging_reml(
     pc: dict[str, float],
 ) -> dict:
     P, d = Xc.shape
-    Hc, Hq = _trend_basis(Xc, P), _trend_basis(Xq, P)
+    Hc, Hq = _trend_basis(Xc, Xq)
     q = Hc.shape[1]
     layout = _Layout(d, 0)
 

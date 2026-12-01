@@ -144,3 +144,13 @@ def test_added_or_removed_data_cfg_keys_keep_cached_fits() -> None:
     assert not fingerprints_match(stored, {**added, "seed": 1})
     # A key removed from the config since does not invalidate it either.
     assert fingerprints_match(stored, {"seed": 42, "data_cfg": {"scm_residual": {"enabled": False}}})
+
+
+def test_kriging_with_constant_and_collinear_features() -> None:
+    """A feature constant over the context (all-ocean land-sea mask) or collinear with another one."""
+    ep = _gp_episode(P=40, N=20, d=2, seed=5)
+    Xc, Xq = ep["x_norm_train"], ep["x_norm_test"]
+    Xc = torch.cat([Xc, torch.zeros(40, 1), 2.0 * Xc[:, :1]], 1)
+    Xq = torch.cat([Xq, torch.zeros(20, 1), 2.0 * Xq[:, :1]], 1)
+    res = fit_statistical_baseline("kriging_reml", Xc, ep["y_train"], Xq, ep["y_test"], n_restarts=1, max_iter=60)
+    assert math.isfinite(res["y_nll"]["total"])

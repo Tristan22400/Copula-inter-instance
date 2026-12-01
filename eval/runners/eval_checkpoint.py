@@ -24,7 +24,13 @@ import torch
 from omegaconf import OmegaConf
 from torch import Tensor
 
-from eval.baselines.extra import extra_episode_rows, load_np_models, np_fingerprint, prefit_extra_baselines
+from eval.baselines.extra import (
+    EXTRA_ALGO_VERSIONS,
+    extra_episode_rows,
+    load_np_models,
+    np_fingerprint,
+    prefit_extra_baselines,
+)
 from eval.runners.episode_scoring import (
     _baseline_worker_count,
     _episode_baselines,
@@ -127,6 +133,7 @@ def _results_fingerprint(
             "methods": list(spec.baselines.extra),
             "restarts": spec.baselines.extra_restarts,
             "max_iter": spec.baselines.extra_max_iter,
+            "versions": {m: EXTRA_ALGO_VERSIONS[m] for m in spec.baselines.extra},
         }
     if spec.neural_process.ckpts:
         fp["neural_process"] = np_fingerprint(list(spec.neural_process.ckpts))

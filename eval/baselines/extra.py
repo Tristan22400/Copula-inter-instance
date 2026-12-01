@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from copula_inter.neural_process.model import TransformerNP
 
 __all__ = [
+    "EXTRA_ALGO_VERSIONS",
     "EXTRA_LABELS",
     "STAT_METHODS",
     "extra_cache_path",
@@ -65,8 +66,8 @@ __all__ = [
     "prefit_extra_baselines",
 ]
 
-# Bump when a statistical fit changes in a way its settings do not capture.
-EXTRA_ALGO_VERSION = 1
+# Per method: bump when its fit changes in a way its settings do not capture (refits that method only).
+EXTRA_ALGO_VERSIONS = {"kriging_reml": 2, "warped_gp": 1, "tprocess": 1, "gp_bayes_is": 1}
 
 EXTRA_LABELS = {
     "kriging_reml": "Universal kriging (REML; Matern/RBF picked on context)",
@@ -120,7 +121,7 @@ def extra_fingerprint(base_fp: dict, method: str, settings: dict[str, Any]) -> d
     """
     fp = {k: base_fp[k] for k in _EPISODE_IDENTITY_KEYS if k in base_fp}
     fp["extra_method"] = method
-    fp["extra_algo_version"] = EXTRA_ALGO_VERSION
+    fp["extra_algo_version"] = EXTRA_ALGO_VERSIONS[method]
     fp["extra_settings"] = dict(settings)
     return fp
 
