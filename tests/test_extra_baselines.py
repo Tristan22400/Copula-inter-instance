@@ -132,3 +132,15 @@ def test_extra_rows_in_tables() -> None:
     nan3 = {"total": float("nan"), "marginal": float("nan"), "copula": float("nan")}
     t_rows = [{"icl": nan3, "tprocess": {"total": 1.0, "marginal": 1.0, "copula": 0.0}, "np_ar": nan3}]
     assert [k for k, _ in _extra_rows_total(t_rows)] == ["tprocess", "np_ar"]
+
+
+def test_new_data_cfg_keys_keep_cached_fits() -> None:
+    from eval.baselines.classical import fingerprints_match
+
+    stored = {"seed": 42, "data_cfg": {"P_max": 128, "scm_residual": {"enabled": False}}}
+    added = {"seed": 42, "data_cfg": {"P_max": 128, "repit_overlay": None, "scm_residual": {"enabled": False, "x": 1}}}
+    assert fingerprints_match(stored, added)
+    assert not fingerprints_match(stored, {"seed": 42, "data_cfg": {"P_max": 64, "scm_residual": {"enabled": False}}})
+    assert not fingerprints_match(stored, {**added, "seed": 1})
+    # A key the stored fingerprint has but the current one lacks still invalidates it.
+    assert not fingerprints_match(stored, {"seed": 42, "data_cfg": {"scm_residual": {"enabled": False}}})

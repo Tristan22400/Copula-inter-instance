@@ -753,9 +753,25 @@ def _comparable_fingerprint(fingerprint: Any) -> Any:
     return out
 
 
+def _restrict_to_stored(current: Any, stored: Any) -> Any:
+    """current without the dict keys (at any depth) that stored lacks."""
+    if not isinstance(current, dict) or not isinstance(stored, dict):
+        return current
+    return {k: _restrict_to_stored(v, stored[k]) for k, v in current.items() if k in stored}
+
+
 def fingerprints_match(stored: Any, current: dict) -> bool:
-    """Whether a cache entry written under fingerprint stored can serve a run with fingerprint current."""
-    return _comparable_fingerprint(stored) == _comparable_fingerprint(current)
+    """Whether a cache entry written under fingerprint stored can serve a run with fingerprint current.
+
+    Generator settings added to the data config after an entry was written (keys of the current
+    data_cfg that the stored one lacks) do not invalidate it: a new key enters with the default that
+    keeps the old generator, and each entry's targets are checked against the episode anyway
+    (prefit._valid_cached_entry). A value that differs in a key both record still invalidates it.
+    """
+    stored_c, current_c = _comparable_fingerprint(stored), _comparable_fingerprint(current)
+    if isinstance(stored_c, dict) and isinstance(stored_c.get("data_cfg"), dict) and "data_cfg" in current_c:
+        current_c = {**current_c, "data_cfg": _restrict_to_stored(current_c["data_cfg"], stored_c["data_cfg"])}
+    return bool(stored_c == current_c)
 
 
 def load_baseline_cache(path: str, fingerprint: dict) -> dict[str, dict]:
