@@ -148,3 +148,14 @@ def test_checkpoint_round_trip(tmp_path: Path) -> None:
     back = load_np(path)
     ep = {k: (v.float() if v.is_floating_point() else v) for k, v in _episode().items()}
     torch.testing.assert_close(_lp(back, ep)["total"], _lp(model.eval(), ep)["total"])
+
+
+@pytest.mark.parametrize("head", NP_HEADS)
+def test_log_prob_under_bf16_autocast(head: str) -> None:
+    """The likelihood heads run in float32 under autocast (the low-rank Cholesky solve rejects bf16)."""
+    model = _model(head).float()
+    ep = {k: (v.float() if v.is_floating_point() else v) for k, v in _episode().items()}
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        lp = _lp(model, ep)
+    assert lp["total"].dtype == torch.float32
+    assert bool(torch.isfinite(lp["total"]).all())

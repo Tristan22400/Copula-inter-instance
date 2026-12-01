@@ -235,14 +235,38 @@ def np_log_prob(
     m = mask_t.to(yt.dtype)
     n = m.sum(-1)
     log_jac = -torch.log(std) * n  # standardization: p(y) = p(y~) / std per point
+
+    reveal = cfg.head == "ar_spline"
+    out = model.encode(x_c, yc, mask_c, x_t, yt if reveal else None, reveal_targets=reveal)
+    # The likelihoods (Woodbury, Cholesky, spline inverse) run in float32 even under autocast.
+    dt = torch.promote_types(yt.dtype, torch.float32)  # at least float32 (float64 inputs stay float64)
+    with torch.autocast(device_type=out.device.type, enabled=False):
+        return _head_log_prob(
+            model, out.to(dt), yt.to(dt), m.to(dt), n.to(dt), log_jac.to(dt), marginal_split, x_c, yc, mask_c, x_t
+        )
+
+
+def _head_log_prob(
+    model: TransformerNP,
+    out: Tensor,
+    yt: Tensor,
+    m: Tensor,
+    n: Tensor,
+    log_jac: Tensor,
+    marginal_split: bool,
+    x_c: Tensor,
+    yc: Tensor,
+    mask_c: Tensor,
+    x_t: Tensor,
+) -> dict[str, Tensor]:
+    """np_log_prob after the encoder: head outputs out (B, N, head_dim) in float32 to log-densities."""
+    cfg = model.cfg
+    mask_t = m > 0
     nan = torch.full_like(n, float("nan"))
 
     def scale(raw: Tensor) -> Tensor:
         return F.softplus(raw) + cfg.min_scale
 
-    reveal = cfg.head == "ar_spline"
-    out = model.encode(x_c, yc, mask_c, x_t, yt if reveal else None, reveal_targets=reveal).float()
-    yt = yt.float()
     res: dict[str, Tensor] = {"n": n}
     if cfg.head == "diag":
         mu, sd = out[..., 0], scale(out[..., 1])
@@ -282,7 +306,8 @@ def np_log_prob(
     # ar_spline
     res["total"] = _spline_chain_logpdf(out, yt, m, cfg) + log_jac
     if marginal_split:
-        out0 = model.encode(x_c, yc, mask_c, x_t).float()
+        with torch.autocast(device_type=out.device.type, enabled=torch.is_autocast_enabled(out.device.type)):
+            out0 = model.encode(x_c, yc, mask_c, x_t).to(out.dtype)
         res["marginal"] = _spline_chain_logpdf(out0, yt, m, cfg) + log_jac
         res["copula"] = res["total"] - res["marginal"]
     else:
