@@ -129,6 +129,7 @@ def _single_episode_nll(
         "x_train": batch["x_train"][b : b + 1, :n_tr],
         "z_train": z_cache["z_train"][b, :n_tr].to(device).unsqueeze(0),
         "x_test": batch["x_test"][b : b + 1, :n_te],
+        "y_train": batch["y_train"][b : b + 1, :n_tr],
     }
     Sigma = _scoring_copula(model(sub_batch), cfg, jitter)
     z_test = z_cache["z_test"][b, :n_te].to(device).unsqueeze(0)

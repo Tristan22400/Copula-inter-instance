@@ -31,6 +31,12 @@ model:
   num_components: 1
   mixture_weights: global  # global or context attention; used when num_components > 1
   mixture_means: false  # per-component mean mu_k (Gaussian mixture copula); needs num_components > 1
+  # Feed the backbone the frozen marginal's mean/log-spread at every row (two extra columns).
+  marginal_features: false
+  marginal_features_ckpt: null  # TabICL checkpoint for those columns; null = the PIT checkpoint
+  # Per-episode z-scored raw y_train for the backbone: none, append (extra input column,
+  # 0 on query rows, z_train kept) or replace (conditions on it instead of z_train).
+  y_train_input: none
 
 # Multi-process parallel dataset generation only (src/copula_inter/generate_pit_dataset.py,
 # launched via scripts/generate_dataset.sh's GEN_WORKERS) -- ignored by

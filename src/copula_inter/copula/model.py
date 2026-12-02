@@ -11,11 +11,20 @@ emits per-test-row features of size feature_dim. copula_head maps each row to
 
 The other parametrizations ("cossim", "tanhnorm", "sparse_covnorm") live in
 copula/correlation.py.
+
+With model.marginal_features the backbone also sees, as two extra input columns, the
+frozen marginal's predictive mean and log-spread at every row (marginal_feature_columns).
+The copula's z-space dependence is largely the marginal's shared mean error, which the
+backbone can then read off by comparing these with the context.
+
+model.y_train_input gives the backbone the per-episode z-scored raw context target
+(scaled_y_train): "append" adds it as one more input column (0 on query rows) next to
+z_train; "replace" conditions on it instead of z_train, in the backbone and the gate.
 """
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
@@ -35,6 +44,80 @@ from copula_inter.copula.correlation import (
 
 # Parametrizations whose copula_head emits W only (no s column).
 _NO_SCALAR_COLUMN = {"tanhnorm"}
+
+# Floor on the marginal's quantile spread before its log (standardized-y units).
+_MIN_MARGINAL_SPREAD = 1e-3
+
+
+def _quantile_summary(quantiles: Tensor) -> Tensor:
+    """(..., Q) predictive quantiles -> (..., 2) [mean, log spread], both over the quantile grid."""
+    mean = quantiles.mean(dim=-1)
+    spread = quantiles.std(dim=-1).clamp(min=_MIN_MARGINAL_SPREAD)
+    return torch.stack([mean, spread.log()], dim=-1)
+
+
+@torch.no_grad()
+def _episode_marginal_columns(marginal: Any, x_train: Tensor, y_train: Tensor, x_test: Tensor) -> tuple[Tensor, Tensor]:
+    """Marginal summaries of one batch of equal-size episodes.
+
+    x_train (B, P, d), y_train (B, P), x_test (B, N, d) -> (B, P, 2), (B, N, 2). Targets are
+    z-scored per episode, as the PIT does. Query rows are predicted from the full context;
+    context rows in-sample (one more forward, with the context as its own query set).
+    """
+    from copula_inter.marginal.pit import tabicl_forward  # local: pit.py imports the data package
+
+    mean = y_train.mean(dim=1, keepdim=True)
+    std = y_train.std(dim=1, keepdim=True).clamp(min=1e-8) if y_train.shape[1] > 1 else torch.ones_like(mean)
+    y_scaled = ((y_train - mean) / std).float()
+    x_train, x_test = x_train.float(), x_test.float()
+    q_test = tabicl_forward(marginal, torch.cat([x_train, x_test], dim=1), y_scaled).to(x_train.device)
+    q_train = tabicl_forward(marginal, torch.cat([x_train, x_train], dim=1), y_scaled).to(x_train.device)
+    return _quantile_summary(q_train), _quantile_summary(q_test)
+
+
+@torch.compiler.disable
+def marginal_feature_columns(marginal: Any, batch: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
+    """(B, P, 2) and (B, N, 2) [mean, log spread] of the frozen marginal at the context and query rows.
+
+    Needs batch["y_train"] (raw targets). Padded context rows (train_mask False) get zeros and
+    are left out of each episode's fit.
+    """
+    if "y_train" not in batch:
+        raise KeyError("model.marginal_features needs batch['y_train'] (the raw context targets)")
+    x_train, x_test, y_train = batch["x_train"], batch["x_test"], batch["y_train"]
+    mask = batch.get("train_mask")
+    if mask is None or bool(mask.all()):
+        return _episode_marginal_columns(marginal, x_train, y_train, x_test)
+    B, P, _ = x_train.shape
+    f_train = x_train.new_zeros(B, P, 2)
+    f_test = x_train.new_zeros(B, x_test.shape[1], 2)
+    for b in range(B):
+        keep = mask[b].bool()
+        ft, fq = _episode_marginal_columns(
+            marginal, x_train[b : b + 1, keep], y_train[b : b + 1, keep], x_test[b : b + 1]
+        )
+        f_train[b, keep] = ft[0].to(f_train.dtype)
+        f_test[b] = fq[0].to(f_test.dtype)
+    return f_train, f_test
+
+
+Y_TRAIN_INPUTS = ("none", "append", "replace")
+
+
+def scaled_y_train(batch: dict[str, Tensor]) -> Tensor:
+    """(B, P) raw context targets z-scored per episode over the real rows; padded rows are 0."""
+    if "y_train" not in batch:
+        raise KeyError("model.y_train_input needs batch['y_train'] (the raw context targets)")
+    y = batch["y_train"].float()
+    mask = batch.get("train_mask")
+    valid = torch.ones_like(y, dtype=torch.bool) if mask is None else mask.bool()
+    count = valid.sum(dim=1, keepdim=True)
+    mean = y.masked_fill(~valid, 0).sum(dim=1, keepdim=True) / count.clamp_min(1)
+    centered = (y - mean).masked_fill(~valid, 0)
+    # Unbiased std as in the PIT (_episode_marginal_columns); 1 for a single-row context.
+    var = centered.square().sum(dim=1, keepdim=True) / (count - 1).clamp_min(1)
+    std = torch.where(count > 1, var.sqrt().clamp_min(1e-8), torch.ones_like(var))
+    return centered / std
 
 
 def _renormalize_to_unit_diagonal(M: Tensor) -> Tensor:
@@ -242,8 +325,17 @@ class CopulaTabICL(nn.Module):
         mixture_weights: str = "global",
         sigma_jitter: float = 1e-4,
         mixture_means: bool = False,
+        marginal_features: bool = False,
+        y_train_input: str = "none",
     ) -> None:
         super().__init__()
+        self.marginal_features = marginal_features
+        if y_train_input not in Y_TRAIN_INPUTS:
+            raise ValueError(f"model.y_train_input must be one of {Y_TRAIN_INPUTS}")
+        self.y_train_input = y_train_input
+        # The frozen marginal is held outside the module tree (set_marginal): it is neither
+        # trained nor saved with the copula, and the checkpoint's cfg names it.
+        self.__dict__["_marginal"] = None
         if mixture_means and num_components < 2:
             raise ValueError("model.mixture_means needs model.num_components > 1 (one component has no mean)")
         if num_components < 1:
@@ -283,11 +375,25 @@ class CopulaTabICL(nn.Module):
             # softplus(-6) ~= 0.0025 starts the threshold near-inactive; at 0 the relu has no gradient.
             self.sparse_lambda_raw = nn.Parameter(torch.full((num_components,), -6.0))
 
+    def set_marginal(self, marginal: Any) -> None:
+        """Attach the frozen marginal whose summaries model.marginal_features feeds the backbone."""
+        self.__dict__["_marginal"] = marginal
+
+    def _marginal_on(self, device: torch.device) -> Any:
+        marginal = self.__dict__["_marginal"]
+        if marginal is None:
+            raise RuntimeError("model.marginal_features is on but no marginal is attached (set_marginal)")
+        if next(marginal.parameters()).device != device:
+            marginal.to(device)
+        return marginal
+
     def context_logits(self, batch: dict[str, Tensor]) -> Tensor | None:
         """Compute mixture logits once from the fixed, pre-PIT-aligned context."""
         if self.num_components == 1:
             return None
         x, z = batch.get("gate_x_train", batch["x_train"]), batch.get("gate_z_train", batch["z_train"])
+        if self.y_train_input == "replace":
+            z = scaled_y_train(batch).to(z.dtype)
         if self.mixture_weights == "global":
             return self.global_logits.expand(x.shape[0], -1)
         mask = batch.get("train_mask")
@@ -300,6 +406,16 @@ class CopulaTabICL(nn.Module):
         x_train = batch["x_train"]  # (B, P_max, d_x)
         x_test = batch["x_test"]  # (B, N_max, d_x)
         z_train = batch["z_train"]  # (B, P_max) — Z-space context labels
+        if self.marginal_features:
+            f_train, f_test = marginal_feature_columns(self._marginal_on(x_train.device), batch)
+            x_train = torch.cat([x_train, f_train.to(x_train.dtype)], dim=-1)  # (B, P_max, d_x + 2)
+            x_test = torch.cat([x_test, f_test.to(x_test.dtype)], dim=-1)  # (B, N_max, d_x + 2)
+        if self.y_train_input == "append":
+            y_col = scaled_y_train(batch).to(x_train.dtype).unsqueeze(-1)
+            x_train = torch.cat([x_train, y_col], dim=-1)
+            x_test = torch.cat([x_test, x_test.new_zeros(*x_test.shape[:-1], 1)], dim=-1)
+        elif self.y_train_input == "replace":
+            z_train = scaled_y_train(batch).to(z_train.dtype)
 
         X = torch.cat([x_train, x_test], dim=1)  # (B, T, d_x)
         features = self.feature_extractor(X, z_train)  # (B, N_max, feature_dim)
@@ -345,7 +461,17 @@ def build_copula_transformer(cfg: DictConfig) -> CopulaTabICL:
         mixture_weights=str(cfg.model.get("mixture_weights", "global")),
         sigma_jitter=float(cfg.model.get("sigma_jitter", 1e-4)),
         mixture_means=bool(cfg.model.get("mixture_means", False)),
+        marginal_features=bool(cfg.model.get("marginal_features", False)),
+        y_train_input=str(cfg.model.get("y_train_input", "none")),
     )
+    if model.marginal_features:
+        from copula_inter.marginal.pit import load_tabicl, resolve_pit_ckpt
+
+        ckpt = cfg.model.get("marginal_features_ckpt") or resolve_pit_ckpt(cfg)
+        if ckpt is None:
+            raise ValueError("model.marginal_features needs model.marginal_features_ckpt or a TabICL PIT checkpoint")
+        model.set_marginal(load_tabicl(str(ckpt), device="cpu"))
+        print(f"[copula] marginal_features: backbone sees the mean/log-spread of the frozen marginal {ckpt}")
 
     lora_cfg = cfg.get("lora", {})
     if bool(lora_cfg.get("enabled", False)):

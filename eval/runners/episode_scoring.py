@@ -137,6 +137,7 @@ def _eval_icl_episode(
             "x_train": X_train.unsqueeze(0),
             "x_test": X_test.unsqueeze(0),
             "z_train": z_train.unsqueeze(0),
+            "y_train": ep["y_train"].to(device).unsqueeze(0),  # read only by model.marginal_features
             "train_mask": train_mask,
         }
         with torch.no_grad():

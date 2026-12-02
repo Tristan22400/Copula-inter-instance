@@ -97,6 +97,8 @@ def _build_era5_val_batches(
             "x_train": x_train.unsqueeze(0).expand(n_days_p, -1, -1).contiguous(),
             "x_test": x_test.unsqueeze(0).expand(n_days_p, -1, -1).contiguous(),
             "z_train": z_train,
+            # Raw context targets, read only by model.marginal_features.
+            "y_train": torch.as_tensor(probe["context_values_per_day"], dtype=torch.float32, device=device),
             "test_mask": torch.ones(n_days_p, probe["D"], dtype=torch.bool, device=device),
         }
         region_batch = {
@@ -199,7 +201,7 @@ def _build_era5_viz_batch(cfg: DictConfig, tabicl_marginal: TabICLLike | None, d
     x_full = np.concatenate([x_train_norm, x_test_norm], axis=0)
     x_batch = torch.as_tensor(x_full, dtype=torch.float32, device=device).unsqueeze(0)
 
-    true_fields, z_train_per_day = [], []
+    true_fields, z_train_per_day, context_values_per_day = [], [], []
     dists_per_day: list[QuantileDistribution | None] = []
     y_mean_per_day, y_std_per_day = [], []
     gp_post_per_day: list = []
@@ -210,6 +212,7 @@ def _build_era5_viz_batch(cfg: DictConfig, tabicl_marginal: TabICLLike | None, d
         frame = data["t2m"][d]
         true_fields.append(frame)
         context_values = frame.ravel()[context_idx]
+        context_values_per_day.append(context_values)
         z_train_d = compute_context_z_train(x_train_norm, context_values, tabicl_marginal, device, k_folds=pit_k_folds)
         z_train_per_day.append(z_train_d)
         gp_post_per_day.append(
@@ -273,6 +276,7 @@ def _build_era5_viz_batch(cfg: DictConfig, tabicl_marginal: TabICLLike | None, d
         "x_train_norm": x_train_norm,
         "x_test_norm": x_test_norm,
         "z_train_per_day": z_train_per_day,
+        "context_values_per_day": context_values_per_day,
         "dists_per_day": dists_per_day,
         "y_mean_per_day": y_mean_per_day,
         "y_std_per_day": y_std_per_day,
@@ -428,7 +432,8 @@ def _era5_viz_fig(
     gp_post_z = vb.get("gp_post_z_per_day") or [None] * len(vb["days"])
     for i in range(len(vb["days"])):
         z_train_v = torch.as_tensor(vb["z_train_per_day"][i], dtype=torch.float32, device=device).unsqueeze(0)
-        out_v = model({"x_train": x_train_v, "z_train": z_train_v, "x_test": x_test_v})
+        y_train_v = torch.as_tensor(vb["context_values_per_day"][i], dtype=torch.float32, device=device).unsqueeze(0)
+        out_v = model({"x_train": x_train_v, "z_train": z_train_v, "x_test": x_test_v, "y_train": y_train_v})
         if "mixture_logits" in out_v:
             mixture = build_copula(out_v, jitter, cfg.model.get("correlation_parametrization", "covnorm"))
             k = int(rng_v.choice(mixture.U.shape[1], p=mixture.logits[0].double().softmax(-1).cpu().numpy()))
@@ -525,7 +530,8 @@ def _era5_z_samples_fig(
     x_train_v = torch.as_tensor(vb["x_train_norm"], dtype=torch.float32, device=device).unsqueeze(0)
     x_test_v = torch.as_tensor(vb["x_test_norm"], dtype=torch.float32, device=device).unsqueeze(0)
     z_train_v = torch.as_tensor(vb["z_train_per_day"][0], dtype=torch.float32, device=device).unsqueeze(0)
-    out_v = model({"x_train": x_train_v, "z_train": z_train_v, "x_test": x_test_v})
+    y_train_v = torch.as_tensor(vb["context_values_per_day"][0], dtype=torch.float32, device=device).unsqueeze(0)
+    out_v = model({"x_train": x_train_v, "z_train": z_train_v, "x_test": x_test_v, "y_train": y_train_v})
     if "mixture_logits" in out_v:
         mixture = build_copula(out_v, jitter, cfg.model.get("correlation_parametrization", "covnorm"))
         weights = mixture.logits[0].double().softmax(-1).cpu().numpy()
