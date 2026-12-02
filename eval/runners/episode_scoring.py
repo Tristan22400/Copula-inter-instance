@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Iterator
 
@@ -57,6 +58,8 @@ from copula_inter.marginal.pit import (
 from eval.baselines.autoregressive import (
     ar_parts_from_log_pdf,
     autoregressive_log_pdf,
+    backend_autoregressive_log_pdf,
+    backend_teacher_forced_log_pdf,
 )
 from eval.baselines.classical import (
     assert_shared_z_test,
@@ -418,32 +421,69 @@ def _episode_marginal_pit(ctx: _EvalContext, ep: dict, ep_i: int) -> dict[str, T
     return marginal_pit
 
 
-def _add_autoregressive_log_pdf(ctx: _EvalContext, ep: dict, local_i: int, ep_i: int) -> None:
-    """Store the teacher-forced autoregressive chain's log-densities in ep (ERA5 precomputes them)."""
+def _wants_autoregressive(ctx: _EvalContext, ep: dict, local_i: int) -> bool:
+    """Whether episode local_i still needs its chain (on, within autoregressive.n_episodes, not precomputed)."""
+    spec = ctx.spec.autoregressive
+    if not spec.enabled or "ar_log_pdf" in ep:
+        return False
+    return spec.n_episodes is None or local_i < spec.n_episodes
+
+
+def _add_backend_autoregressive_log_pdfs(ctx: _EvalContext, planned: list[_PlannedEpisode]) -> None:
+    """Store a generic backend's teacher-forced chain in every planned episode that needs one, in one batched pass.
+
+    Steps of every episode with the same context size share a forward
+    (backend_teacher_forced_log_pdf), so the chain costs a few large forwards
+    per context size instead of N small sequential ones per episode. Sampled
+    chains and TabICL keep the per-episode path (_add_autoregressive_log_pdf).
+    """
     spec = ctx.spec
-    if not spec.autoregressive.enabled or "ar_log_pdf" in ep:
+    if ctx.marginal_backend is None or spec.autoregressive.conditioning != "teacher_forcing":
         return
-    if spec.autoregressive.n_episodes is not None and local_i >= spec.autoregressive.n_episodes:
+    todo = [p for p in planned if _wants_autoregressive(ctx, p.ep, p.local_i) and p.ep["x_norm_train"].shape[0] >= 2]
+    if not todo:
         return
-    if ctx.tabicl_marginal is None:
-        raise RuntimeError("autoregressive scoring needs the loaded TabICL marginal")
-    device = ctx.device
-    ep["ar_log_pdf"] = (
-        autoregressive_log_pdf(
-            ctx.tabicl_marginal,
-            ep["x_norm_train"].to(device).unsqueeze(0),
-            ep["y_train"].to(device).unsqueeze(0),
-            ep["x_norm_test"].to(device).unsqueeze(0),
-            ep["y_test"].to(device).unsqueeze(0),
-            order=spec.autoregressive.order,
-            conditioning=spec.autoregressive.conditioning,
-            max_context=spec.autoregressive.max_context,
-            seed=spec.seed,
-            episode_indices=[ep_i],
-        )["log_pdf"][0]
-        .detach()
-        .cpu()
+    t0 = time.time()
+    print(f"\n[ar] {ctx.marginal_backend} teacher-forced chain on {len(todo)} episodes, steps batched by context size")
+    outs = backend_teacher_forced_log_pdf(
+        ctx.marginal_backend,
+        ctx.marginal_regressor,
+        [(p.ep["x_norm_train"], p.ep["y_train"], p.ep["x_norm_test"], p.ep["y_test"]) for p in todo],
+        order=spec.autoregressive.order,
+        max_context=spec.autoregressive.max_context,
+        seed=spec.seed,
+        episode_indices=[p.ep_i for p in todo],
+        progress_every_s=60.0,
     )
+    for p, o in zip(todo, outs):
+        p.ep["ar_log_pdf"] = o["log_pdf"].float()
+    n_steps = sum(int(p.ep["x_norm_test"].shape[0]) for p in todo)
+    print(f"[ar] done: {n_steps} episode-steps in {time.time() - t0:.0f} s", flush=True)
+
+
+def _add_autoregressive_log_pdf(ctx: _EvalContext, ep: dict, local_i: int, ep_i: int) -> None:
+    """Store the autoregressive chain's log-densities in ep (ERA5 and the batched backend pass precompute them)."""
+    spec = ctx.spec
+    if not _wants_autoregressive(ctx, ep, local_i):
+        return
+    device = ctx.device
+    kw: dict[str, Any] = dict(
+        order=spec.autoregressive.order,
+        conditioning=spec.autoregressive.conditioning,
+        max_context=spec.autoregressive.max_context,
+        seed=spec.seed,
+        episode_indices=[ep_i],
+    )
+    tensors = [ep[k].to(device).unsqueeze(0) for k in ("x_norm_train", "y_train", "x_norm_test", "y_test")]
+    if ctx.marginal_backend is not None:
+        if tensors[0].shape[1] < 2:
+            return
+        out = backend_autoregressive_log_pdf(ctx.marginal_backend, ctx.marginal_regressor, *tensors, **kw)
+    elif ctx.tabicl_marginal is not None:
+        out = autoregressive_log_pdf(ctx.tabicl_marginal, *tensors, **kw)
+    else:
+        raise RuntimeError("autoregressive scoring needs a loaded marginal (TabICL or a generic backend)")
+    ep["ar_log_pdf"] = out["log_pdf"][0].detach().float().cpu()
 
 
 def _baselines_in_raw_nats(ep: dict, baselines: _BaselineResults) -> _BaselineResults:

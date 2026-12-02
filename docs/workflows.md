@@ -383,8 +383,8 @@ table compares correlations on a shared `z_test`.
 - `oracle`: the exact-GP LOO, an idealized upper bound;
 - `tabpfn35_fast` / `kumo_small`: score against the marginal a run was trained
   with. Its weights default to the checkpoint's own `data.z_train_marginal_ckpt`
-  (override with `marginal.backend_ckpt=<path>`). Leave the autoregressive row
-  off (the default): it needs the TabICL marginal.
+  (override with `marginal.backend_ckpt=<path>`). The autoregressive row works with
+  these marginals too (see "The autoregressive row").
 
 `output.dump_episodes=scores.json` saves per-episode scores, and
 `python -m eval.results scores.json` re-renders the totals later without loading
@@ -754,7 +754,7 @@ python -m eval.runners.ctr23_full_eval marginal=tabpfn35_fast data_id=44957 \
 
 ### The autoregressive row
 
-This row is off by default (`autoregressive.enabled=true`; TabICL marginal only). It uses the same marginal
+This row is off by default (`autoregressive.enabled=true`; TabICL, `tabpfn35_fast` or `kumo_small`). It uses the same marginal
 with no copula head, revealing the query points one at a time so that each
 prediction conditions on the ones already revealed:
 
@@ -776,10 +776,17 @@ copula head has to beat:
 | `autoregressive.max_context=K` | Cap the chain's context. The episode's own P rows are always kept, and the oldest revealed rows are dropped first |
 | `autoregressive.n_episodes=M` | Run the chain on the first M episodes only |
 
-It runs on the GPU, batched over `era5.pit_batch` episodes; measured at about
+Cost. Context rows attend to each other and the feature/target normalisation is
+taken over the context, so revealing a point changes every context row's keys and
+values: no KV cache carries over exactly from one step to the next, and the chain
+costs one forward per step. With teacher forcing the contexts are known in advance,
+so for `tabpfn35_fast` / `kumo_small` every (episode, step) pair with the same context
+size runs in one batched forward across all episodes
+(`backend_teacher_forced_log_pdf`), before the baseline fits. TabPFN-3.5 on an RTX
+A6000 (float32) is then compute-bound at about 4.6e4 context rows/s: 0.31 s/episode
+at P=30, N=128 against 3.2 s/episode one step at a time, equal to 2e-4 nats. The
+TabICL chain runs batched over `era5.pit_batch` episodes; measured at about
 1.5 s/episode on an RTX PRO 6000 Blackwell and 3.6 s/episode on an RTX A5000.
-It is TabICL-only: the other backends have no one-query-at-a-time entry point
-and raise an error rather than silently dropping the row.
 
 ### Real-world tabular benchmarks
 

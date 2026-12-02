@@ -24,7 +24,13 @@ import torch
 from omegaconf import OmegaConf
 from torch import Tensor
 
-from eval.runners.episode_scoring import _episode_baselines, _EvalContext, _prefit_baselines, _score_episode
+from eval.runners.episode_scoring import (
+    _add_backend_autoregressive_log_pdfs,
+    _episode_baselines,
+    _EvalContext,
+    _prefit_baselines,
+    _score_episode,
+)
 from eval.runners.eval_inputs import (
     _load_episodes,
     _load_full_config,
@@ -433,6 +439,15 @@ def run_evaluation(spec: EvalSpec) -> None:
         live_episodes=live_episodes,
         n_available=n_available,
         min_test_points=min_test_points,
+    )
+    # A generic backend's chain for every episode still to score, steps batched across episodes.
+    _add_backend_autoregressive_log_pdfs(
+        ctx,
+        [
+            p
+            for p in episode_plan
+            if results_cache is None or str(p.ep_i) not in results_entries or p.local_i == spec.output.plot_episode
+        ],
     )
     fitted = _prefit_baselines(ctx, episode_plan, cache_entries)
 

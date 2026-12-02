@@ -33,12 +33,14 @@ BACKENDS = {
             "tabpfn35_fast",
             0,
             batched_pit="copula_inter.marginal.tabpfn_marginal:tabpfn_run_pit_batched",
+            autoregressive=True,
             native_quantiles=999,
         ),
         Backend(
             "kumo_small",
             0,
             batched_pit="copula_inter.marginal.kumo_marginal:kumo_run_pit_batched",
+            autoregressive=True,
             native_quantiles=999,
         ),
     )

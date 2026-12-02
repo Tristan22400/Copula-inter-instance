@@ -180,8 +180,9 @@ class RealSpec:
 class AutoregressiveSpec:
     """The chain-rule row: the same marginal revealing test points one at a time (eval/baselines/autoregressive.py)."""
 
-    # Off by default: the chain costs N TabICL passes per episode and gives the same row for every
-    # copula checkpoint (it uses the marginal only). Turn it on for one run per marginal.
+    # Off by default: the chain costs N marginal passes per episode (batched across episodes for
+    # tabpfn35_fast / kumo_small) and gives the same row for every copula checkpoint (it uses the
+    # marginal only). Turn it on for one run per marginal.
     enabled: bool = False
     # "random": seeded per-episode permutation; "natural": grid order (a best case).
     order: str = "random"
@@ -424,13 +425,12 @@ def validate_eval_spec(spec: EvalSpec) -> None:
         raise ValueError("min_icl_coverage must lie in [0, 1]")
     if spec.min_icl_coverage and spec.marginal.z_train_source == "oracle":
         raise ValueError("min_icl_coverage requires a learned marginal")
-    # The autoregressive chain needs the TabICL marginal.
+    # The chain needs a marginal callable with a growing context (TabICL, TabPFN, Kumo).
     z_src = spec.marginal.z_train_source
     if spec.autoregressive.enabled and (z_src == "oracle" or not get_backend(z_src).autoregressive):
         raise ValueError(
-            "autoregressive.enabled requires marginal.z_train_source=tabicl: the chain needs "
-            "a marginal callable with a growing context. Re-run with "
-            "autoregressive.enabled=false for this marginal backend."
+            f"autoregressive.enabled needs a learned marginal (tabicl, tabpfn35_fast or kumo_small), "
+            f"not marginal.z_train_source={z_src}. Re-run with autoregressive.enabled=false."
         )
 
 
