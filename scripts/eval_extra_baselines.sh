@@ -35,9 +35,12 @@ echo "[$(date +%H:%M:%S)] OAR job ${OAR_JOB_ID:-local} — host: $(hostname) —
 case "$PROTOCOL" in
 varshape_*)
     SRC="$MAIN/eval/results/gp_posterior_full_linear/$PROTOCOL"
+    # The original systematic run drew every episode from the systematic composition.
+    ALT=alternate_noncomposite=true
+    [[ "$PROTOCOL" == varshape_systematic ]] && ALT=alternate_noncomposite=false
     python -m eval.runners.eval_checkpoint "config=conf/eval_${PROTOCOL}.yaml" selection.min_test_points=16 \
         ckpt=checkpoints/copula_nano/copula-finetune-marginal-float32/step_0630000.pt \
-        "marginal.tabicl_ckpt=$MARGINAL" n_episodes=500 seed=42 \
+        "marginal.tabicl_ckpt=$MARGINAL" n_episodes=500 seed=42 "$ALT" \
         baselines.gp_predict=posterior baselines.gp_mean=linear \
         "baselines.cache=$SRC/baseline_cache.pt" baselines.cache_readonly=true \
         "$EXTRA" "baselines.extra_cache=$OUT/baseline_cache.pt" \
