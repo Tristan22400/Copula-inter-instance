@@ -70,7 +70,7 @@ def test_mvt_density_integrates_to_one() -> None:
 
 
 def test_sinh_arcsinh_logdet() -> None:
-    w = torch.tensor([0.3, -0.2, -0.5, 0.4], dtype=torch.float64)
+    w = torch.tensor([0.3, -2.0, -0.5, 0.4], dtype=torch.float64)
     y = torch.linspace(-5, 5, 101, dtype=torch.float64).requires_grad_(True)
     g, logdet = _sinh_arcsinh(y, w)
     (grad,) = torch.autograd.grad(g.sum(), y)
@@ -160,12 +160,16 @@ def test_cached_score_gets_fresh_optional_rows() -> None:
     from eval.runners.episode_scoring import with_optional_rows
 
     nan3 = {"total": float("nan"), "marginal": float("nan"), "copula": float("nan")}
-    cached = {
+    cached: dict[str, Any] = {
         "nlls": {"icl": 0.1, "np_old": 0.5},
         "total_nlls": {"icl": {"total": 1.0, "marginal": 1.0, "copula": 0.0}, "np_old": nan3, "tprocess": nan3},
         "meta": {"ep_i": 3},
     }
-    rows = ({"np_new": 0.2}, {}, {"np_new": {"total": 0.7, "marginal": 0.8, "copula": -0.1}})
+    rows: tuple[dict[str, float], dict[str, torch.Tensor], dict[str, dict[str, float]]] = (
+        {"np_new": 0.2},
+        {},
+        {"np_new": {"total": 0.7, "marginal": 0.8, "copula": -0.1}},
+    )
     out = with_optional_rows(cached, rows)
     assert set(out["nlls"]) == {"icl", "np_new"}
     assert set(out["total_nlls"]) == {"icl", "np_new"}
@@ -181,3 +185,11 @@ def test_results_cache_ignores_optional_row_settings(tmp_path: Path) -> None:
     assert load_results_cache(path, {"seed": 1}, ignore_keys=("extra", "neural_process")) == {"0": {"x": 1}}
     assert load_results_cache(path, {"seed": 2}, ignore_keys=("extra", "neural_process")) == {}
     assert load_results_cache(path, {"seed": 1}) == {}
+
+
+def test_warp_tails_are_not_lighter_than_gaussian() -> None:
+    """g(y) grows at most linearly, so a target far outside the context costs a bounded NLL."""
+    w = torch.tensor([0.0, -8.0, 0.0, -8.0], dtype=torch.float64)  # delta -> 1, the identity
+    y = torch.tensor([1e3], dtype=torch.float64)
+    g, _ = _sinh_arcsinh(y, w)
+    assert float(g) <= 1e3 * 1.01

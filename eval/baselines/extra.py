@@ -66,7 +66,7 @@ __all__ = [
 ]
 
 # Per method: bump when its fit changes in a way its settings do not capture (refits that method only).
-EXTRA_ALGO_VERSIONS = {"kriging_reml": 2, "warped_gp": 1, "tprocess": 1, "gp_bayes_is": 1}
+EXTRA_ALGO_VERSIONS = {"kriging_reml": 2, "warped_gp": 2, "tprocess": 1, "gp_bayes_is": 1}
 
 EXTRA_LABELS = {
     "kriging_reml": "Universal kriging (REML; Matern/RBF picked on context)",

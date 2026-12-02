@@ -14,7 +14,7 @@ Methods (STAT_METHODS):
                   coefficients under their flat prior (the REML-consistent predictive).
                   Cressie (1993); Stein (1999).
     warped_gp     Trans-Gaussian kriging / warped GP: a monotone composition of two
-                  sinh-arcsinh maps g, and a GP on g(y). Exact density
+                  sinh-arcsinh maps g (tails at least Gaussian-heavy), and a GP on g(y). Exact density
                   N(g(y_Q); mu, Sigma) prod_i g'(y_i); its copula is Gaussian with R = corr(Sigma).
                   Snelson et al. (2004); Rios & Tobar (2019); Jones & Pewsey (2009).
     tprocess      Student-t process: y ~ MVT(nu, m, K), nu fitted; closed-form multivariate-t
@@ -303,22 +303,39 @@ def _kriging_reml(
     return {"kernel": kind, **_theta_info(layout, theta), **_parts_dict(total, marginal, S)}
 
 
+def _logcosh(a: Tensor) -> Tensor:
+    """log cosh(a), stable for large |a|."""
+    return a.abs() + torch.log1p(torch.exp(-2.0 * a.abs())) - math.log(2.0)
+
+
+# Raw tail parameter b of each warp layer: delta = exp(-softplus(b)) in (0, 1). b = _WARP_B0 is
+# delta ~ 0.95, near the identity.
+_WARP_B0 = -3.0
+
+
 def _sinh_arcsinh(y: Tensor, w: Tensor) -> tuple[Tensor, Tensor]:
-    """Two stacked sinh-arcsinh maps x -> sinh(delta asinh(x) - eps) (delta > 0): (g(y), log g'(y))."""
+    """Two stacked sinh-arcsinh maps x -> sinh(delta asinh(x) - eps): (g(y), log g'(y)).
+
+    w = (eps_1, b_1, eps_2, b_2) with delta_k = exp(-softplus(b_k)) < 1. For large |y|,
+    g(y) ~ |y|^(delta_1 delta_2), so p(y) has tails at least as heavy as a Gaussian's: with
+    delta > 1 a target beyond the context range (common at small P) got a density decaying like
+    exp(-|y|^(2 delta_1 delta_2)) and NLLs in the hundreds.
+    """
     x = y
     logdet = torch.zeros_like(y)
     for k in range(2):
-        eps, delta = w[2 * k], torch.exp(w[2 * k + 1])
-        a = delta * torch.asinh(x) - eps
-        logdet = logdet + torch.log(delta) + torch.log(torch.cosh(a)) - 0.5 * torch.log1p(x.square())
+        eps = w[2 * k]
+        log_delta = -torch.nn.functional.softplus(w[2 * k + 1])
+        a = log_delta.exp() * torch.asinh(x) - eps
+        logdet = logdet + log_delta + _logcosh(a) - 0.5 * torch.log1p(x.square())
         x = torch.sinh(a)
     return x, logdet
 
 
 def _warp_logprior(w: Tensor) -> Tensor:
-    """Shrink the warp toward the identity: eps ~ N(0, 1), log delta ~ N(0, 0.5^2)."""
-    eps, logd = w[0::2], w[1::2]
-    return -0.5 * eps.square().sum() - 0.5 * (logd / 0.5).square().sum()
+    """Shrink the warp toward the identity: eps ~ N(0, 1), b ~ N(_WARP_B0, 1.5^2)."""
+    eps, b = w[0::2], w[1::2]
+    return -0.5 * eps.square().sum() - 0.5 * ((b - _WARP_B0) / 1.5).square().sum()
 
 
 def _warped_gp(
@@ -350,7 +367,10 @@ def _warped_gp(
         return f
 
     kind, theta, _ = _fit_best(
-        obj, lambda k, r: _init_theta(layout, r, Xc, torch.zeros(5, dtype=Xc.dtype), gen), n_restarts, max_iter
+        obj,
+        lambda k, r: _init_theta(layout, r, Xc, torch.tensor([0.0, 0.0, _WARP_B0, 0.0, _WARP_B0], dtype=Xc.dtype), gen),
+        n_restarts,
+        max_iter,
     )
     log_ls, log_os, log_noise, ex = layout.split(theta)
     m, w = ex[0], ex[1:]
