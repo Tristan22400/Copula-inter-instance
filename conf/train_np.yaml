@@ -4,6 +4,7 @@
 #
 #   python -m copula_inter.train_np neural_process.head=lowrank      # Gaussian NP
 #   python -m copula_inter.train_np neural_process.head=gcnp         # Gaussian copula NP
+#   python -m copula_inter.train_np neural_process.head=gcnp_mix     # mixture of Gaussian copulas
 #   python -m copula_inter.train_np neural_process.head=diag         # TNP-D
 #   python -m copula_inter.train_np neural_process.head=ar_spline    # TNP-A, spline-flow output
 #
@@ -37,7 +38,7 @@ wandb:
   project: copula-inter-np
 
 neural_process:
-  head: lowrank      # diag | lowrank | gcnp | ar_spline
+  head: lowrank      # diag | lowrank | gcnp | gcnp_mix | ar_spline
   d_max: 32          # features zero-padded to this width (synthetic d ~ LogNormal(log 10, 0.4): P(d > 32) ~ 0.2%)
   dim: 256
   depth: 6
@@ -47,6 +48,8 @@ neural_process:
   n_bins: 8          # spline bins of gcnp / ar_spline
   spline_bound: 4.0
   min_scale: 1.0e-3
+  num_components: 4      # gcnp_mix: Gaussian copulas in the mixture
+  mixture_means: false   # gcnp_mix: a latent mean per component and query (CopulaTabICL model.mixture_means)
 
 np_training:
   steps: 200000

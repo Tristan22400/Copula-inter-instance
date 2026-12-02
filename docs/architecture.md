@@ -120,7 +120,7 @@ Subpackages:
   - `gp_mle.py`: MAP-fitted gpytorch GP.
   - `classical_kernels.py`: fixed-kernel correlations.
 - **`neural_process/`** holds the amortized neural-process baselines.
-  - `model.py`: `TransformerNP` and its heads (TNP-D, low-rank Gaussian NP, Gaussian copula NP, TNP-A with spline flows), `np_log_prob`.
+  - `model.py`: `TransformerNP` and its heads (TNP-D, low-rank Gaussian NP, Gaussian copula NP, its mixture-of-Gaussian-copulas variant scored with `copula.loss.copula_log_density`, TNP-A with spline flows), `np_log_prob`.
   - `flows.py`: the elementwise rational-quadratic spline.
   - `checkpoint.py`: save and load (`python -m copula_inter.train_np` trains them).
 - **`training/`** runs the copula training loop.

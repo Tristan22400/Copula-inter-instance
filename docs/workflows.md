@@ -815,6 +815,8 @@ each gives a row `np_<label>`. Train them with:
 ```bash
 python -m copula_inter.train_np neural_process.head=lowrank      # Gaussian NP, y_Q ~ N(mu, diag(d) + L L^T)
 python -m copula_inter.train_np neural_process.head=gcnp         # Gaussian copula NP, spline marginals
+python -m copula_inter.train_np neural_process.head=gcnp_mix     # mixture of 4 Gaussian copulas, spline marginals
+python -m copula_inter.train_np neural_process.head=gcnp_mix neural_process.mixture_means=true  # + component means
 python -m copula_inter.train_np neural_process.head=diag         # TNP-D
 python -m copula_inter.train_np neural_process.head=ar_spline    # TNP-A, spline-flow conditionals
 python -m copula_inter.train_np experiment=finetune_era5 np_training.init_ckpt=<np ckpt> \

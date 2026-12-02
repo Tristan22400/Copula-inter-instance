@@ -174,3 +174,71 @@ def test_lowrank_logpdf_stable_for_tiny_noise() -> None:
     S = torch.diag_embed(d.double()) + L.double() @ L.double().transpose(1, 2)
     ref = torch.distributions.MultivariateNormal(torch.zeros(N, dtype=torch.float64), S).log_prob(res.double())
     torch.testing.assert_close(got.double(), ref, rtol=1e-4, atol=1e-2)
+
+
+def _mix_model(means: bool, seed: int = 0) -> TransformerNP:
+    torch.manual_seed(seed)
+    cfg = NPConfig(head="gcnp_mix", d_max=8, dim=32, depth=2, n_heads=4, rank=4, n_bins=6, mixture_means=means)
+    model = TransformerNP(cfg).double().eval()
+    if means:  # spread the component means so the test exercises the mixture-CDF inversion
+        last = model.head[-1]
+        assert isinstance(last, torch.nn.Linear)
+        with torch.no_grad():
+            last.bias.add_(torch.randn_like(last.bias))
+    return model
+
+
+def test_mixture_copula_matches_dense() -> None:
+    """Zero-mean gcnp_mix copula: log sum_k pi_k N(u; 0, R_k) - sum_i log phi(u_i), from dense R_k."""
+    model = _mix_model(means=False)
+    ep = _episode(B=2, N=5)
+    lp = _lp(model, ep)
+    out, h_c = model.encode_full(
+        ep["x_train"],
+        (ep["y_train"] - ep["y_train"].mean(1, keepdim=True)) / ep["y_train"].std(1, keepdim=True),
+        ep["train_mask"],
+        ep["x_test"],
+    )
+    cfg = model.cfg
+    K, r = cfg.num_components, cfg.rank
+    comp = out[..., 2 + spline_param_count(cfg.n_bins) :].reshape(2, 5, K, 1 + r)
+    d = (torch.nn.functional.softplus(comp[..., 0]) + cfg.min_scale).square()
+    L = comp[..., 1:] / math.sqrt(r)
+    log_pi = model.mixture_logits(h_c, ep["train_mask"]).log_softmax(-1)
+    torch.testing.assert_close(log_pi.exp(), lp["mixture_weights"])
+    u = lp["z"]
+    for b in range(2):
+        comps = []
+        for k in range(K):
+            S = torch.diag(d[b, :, k]) + L[b, :, k] @ L[b, :, k].T
+            sd = S.diagonal().rsqrt()
+            R = S * sd[:, None] * sd[None, :]
+            comps.append(
+                log_pi[b, k] + torch.distributions.MultivariateNormal(torch.zeros(5, dtype=R.dtype), R).log_prob(u[b])
+            )
+        ref = torch.logsumexp(torch.stack(comps), 0) - torch.distributions.Normal(0.0, 1.0).log_prob(u[b]).sum()
+        torch.testing.assert_close(lp["copula"][b], ref)
+
+
+def test_mixture_with_means_split_padding_and_normalization() -> None:
+    model = _mix_model(means=True)
+    ep = _episode()
+    lp = _lp(model, ep)
+    torch.testing.assert_close(lp["marginal"] + lp["copula"], lp["total"])
+    assert bool(torch.isfinite(lp["total"]).all())
+    pad = {k: v.clone() for k, v in ep.items()}
+    for kx, ky, km in (("x_train", "y_train", "train_mask"), ("x_test", "y_test", "test_mask")):
+        pad[kx] = torch.cat([pad[kx], 9.0 * torch.ones_like(pad[kx][:, :2])], 1)
+        pad[ky] = torch.cat([pad[ky], 9.0 * torch.ones_like(pad[ky][:, :2])], 1)
+        pad[km] = torch.cat([pad[km], torch.zeros_like(pad[km][:, :2])], 1)
+    lp_pad = _lp(model, pad)
+    for key in ("total", "marginal", "copula"):
+        torch.testing.assert_close(lp_pad[key], lp[key])
+    # The copula of a single query is uniform, with or without component means.
+    one = {**ep, "x_test": ep["x_test"][:, :1], "y_test": ep["y_test"][:, :1], "test_mask": ep["test_mask"][:, :1]}
+    torch.testing.assert_close(_lp(model, one)["copula"], torch.zeros(2, dtype=torch.float64), atol=1e-8, rtol=0)
+
+
+def test_mixture_needs_two_components() -> None:
+    with pytest.raises(ValueError, match="num_components"):
+        NPConfig(head="gcnp_mix", num_components=1)

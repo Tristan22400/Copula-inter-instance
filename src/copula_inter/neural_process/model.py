@@ -9,6 +9,11 @@ One encoder, four predictive heads (``NPConfig.head``):
                monotone rational-quadratic spline per query and u ~ N(0, R), R the correlation
                of diag(d) + L L^T. Its marginal is exactly f_i(y) = phi(u_i) |du_i/dy|, so the
                total NLL splits into a marginal and a Gaussian-copula term like CopulaTabICL's.
+    gcnp_mix   gcnp with a mixture of Gaussian copulas, the copula family of CopulaTabICL's
+               mixture (copula_inter.copula): u ~ sum_k pi_k N(M_k, R_k) mapped to uniform
+               scores, one low-rank R_k (and optional mean M_k) per component and query,
+               episode-level weights pi gated from the pooled context. Its marginals are the
+               same spline flows, so only the copula differs from gcnp.
     ar_spline  TNP-A (Nguyen & Grover 2022) with a spline-flow output: the chain rule
                p(y_1..y_N) = prod_k p(y_k | C, y_<k), every conditional an affine + spline
                flow of a standard normal, all N conditionals in one masked pass.
@@ -29,11 +34,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
+from copula_inter.copula.correlation import GaussianCopulaMixture
+from copula_inter.copula.loss import copula_log_density
 from copula_inter.neural_process.flows import rq_spline, spline_param_count
 
 __all__ = ["NP_HEADS", "NPConfig", "TransformerNP", "np_log_prob", "standardize_context"]
 
-NP_HEADS = ("diag", "lowrank", "gcnp", "ar_spline")
+NP_HEADS = ("diag", "lowrank", "gcnp", "gcnp_mix", "ar_spline")
 _LOG_2PI = math.log(2.0 * math.pi)
 
 
@@ -51,10 +58,14 @@ class NPConfig:
     n_bins: int = 8
     spline_bound: float = 4.0
     min_scale: float = 1e-3
+    num_components: int = 4  # gcnp_mix only
+    mixture_means: bool = False  # gcnp_mix only: a latent mean per component and query
 
     def __post_init__(self) -> None:
         if self.head not in NP_HEADS:
             raise ValueError(f"NPConfig.head={self.head!r} not in {NP_HEADS}")
+        if self.head == "gcnp_mix" and self.num_components < 2:
+            raise ValueError("head=gcnp_mix needs num_components >= 2 (one component is head=gcnp)")
 
 
 def standardize_context(y_c: Tensor, mask_c: Tensor) -> tuple[Tensor, Tensor]:
@@ -125,6 +136,9 @@ class TransformerNP(nn.Module):
         self.blocks = nn.ModuleList(_Block(D, cfg.n_heads, cfg.ff_mult) for _ in range(cfg.depth))
         self.norm = nn.LayerNorm(D)
         self.head = _MLP(D, D, self._head_dim())
+        if cfg.head == "gcnp_mix":
+            # Episode-level mixture weights from the masked mean of the final context states.
+            self.gate = _MLP(D, D, cfg.num_components)
 
     def _head_dim(self) -> int:
         c = self.cfg
@@ -134,6 +148,8 @@ class TransformerNP(nn.Module):
             return 2 + c.rank
         if c.head == "gcnp":
             return 3 + c.rank + spline_param_count(c.n_bins)
+        if c.head == "gcnp_mix":
+            return 2 + spline_param_count(c.n_bins) + c.num_components * (1 + c.rank + int(c.mixture_means))
         return 2 + spline_param_count(c.n_bins)  # ar_spline
 
     def config_dict(self) -> dict:
@@ -149,7 +165,20 @@ class TransformerNP(nn.Module):
         y_t: Tensor | None = None,
         reveal_targets: bool = False,
     ) -> Tensor:
-        """Head outputs (B, N, head_dim) for every query, in standardized-y units.
+        """Head outputs (B, N, head_dim) for every query (see encode_full)."""
+        return self.encode_full(x_c, y_c, mask_c, x_t, y_t, reveal_targets)[0]
+
+    def encode_full(
+        self,
+        x_c: Tensor,
+        y_c: Tensor,
+        mask_c: Tensor,
+        x_t: Tensor,
+        y_t: Tensor | None = None,
+        reveal_targets: bool = False,
+    ) -> tuple[Tensor, Tensor]:
+        """Head outputs (B, N, head_dim) for every query, in standardized-y units, and the final
+        normalized context states (B, P, dim).
 
         x_c (B, P, d), y_c (B, P) standardized, mask_c (B, P); x_t (B, N, d).
         reveal_targets (ar_spline): query k also attends to the revealed targets 1..k-1
@@ -183,8 +212,16 @@ class TransformerNP(nn.Module):
         h = tokens
         for blk in self.blocks:
             h = blk(h, n_kv, mask)
-        out: Tensor = self.head(self.norm(h[:, -N:]))
-        return out
+        h = self.norm(h)
+        out: Tensor = self.head(h[:, -N:])
+        return out, h[:, :P]
+
+    def mixture_logits(self, h_c: Tensor, mask_c: Tensor) -> Tensor:
+        """gcnp_mix component logits (B, K) from the masked mean of the context states h_c (B, P, dim)."""
+        w = mask_c.to(h_c.dtype).unsqueeze(-1)
+        pooled = (h_c * w).sum(1) / w.sum(1).clamp_min(1.0)
+        logits: Tensor = self.gate(pooled)
+        return logits
 
 
 def _lowrank_gauss_logpdf(r: Tensor, d: Tensor, L: Tensor, mask: Tensor) -> Tensor:
@@ -249,12 +286,24 @@ def np_log_prob(
     log_jac = -torch.log(std) * n  # standardization: p(y) = p(y~) / std per point
 
     reveal = cfg.head == "ar_spline"
-    out = model.encode(x_c, yc, mask_c, x_t, yt if reveal else None, reveal_targets=reveal)
+    out, h_c = model.encode_full(x_c, yc, mask_c, x_t, yt if reveal else None, reveal_targets=reveal)
+    mix_logits = model.mixture_logits(h_c, mask_c) if cfg.head == "gcnp_mix" else None
     # The likelihoods (Woodbury, Cholesky, spline inverse) run in float32 even under autocast.
     dt = torch.promote_types(yt.dtype, torch.float32)  # at least float32 (float64 inputs stay float64)
     with torch.autocast(device_type=out.device.type, enabled=False):
         return _head_log_prob(
-            model, out.to(dt), yt.to(dt), m.to(dt), n.to(dt), log_jac.to(dt), marginal_split, x_c, yc, mask_c, x_t
+            model,
+            out.to(dt),
+            yt.to(dt),
+            m.to(dt),
+            n.to(dt),
+            log_jac.to(dt),
+            marginal_split,
+            x_c,
+            yc,
+            mask_c,
+            x_t,
+            None if mix_logits is None else mix_logits.to(dt),
         )
 
 
@@ -270,6 +319,7 @@ def _head_log_prob(
     yc: Tensor,
     mask_c: Tensor,
     x_t: Tensor,
+    mix_logits: Tensor | None = None,
 ) -> dict[str, Tensor]:
     """np_log_prob after the encoder: head outputs out (B, N, head_dim) in float32 to log-densities."""
     cfg = model.cfg
@@ -314,6 +364,29 @@ def _head_log_prob(
         if marginal_split:
             res["R"] = _corr(d_r, L_r)
             res["z"] = u
+        return res
+    if cfg.head == "gcnp_mix":
+        if mix_logits is None:
+            raise ValueError("head=gcnp_mix needs mixture logits")
+        n_sp = spline_param_count(cfg.n_bins)
+        mu, s = out[..., 0], scale(out[..., 1])
+        u, logdet_inv = rq_spline((yt - mu) / s, out[..., 2 : 2 + n_sp], cfg.spline_bound, inverse=True)
+        u = torch.where(mask_t, u, torch.zeros_like(u))
+        B, N = u.shape
+        K = cfg.num_components
+        comp = out[..., 2 + n_sp :].reshape(B, N, K, -1).permute(0, 2, 1, 3)  # (B, K, N, 1 + rank [+ 1])
+        d = scale(comp[..., 0]).square()
+        L = comp[..., 1 : 1 + cfg.rank] / math.sqrt(cfg.rank)
+        var = d + L.square().sum(-1)
+        means = comp[..., -1] if cfg.mixture_means else None
+        mixture = GaussianCopulaMixture(L / var.sqrt().unsqueeze(-1), d / var, mix_logits, means)
+        marg = (_std_normal_logpdf(u) + logdet_inv - torch.log(s)) * m
+        res["marginal"] = marg.sum(-1) + log_jac
+        res["copula"] = copula_log_density(mixture, u, mask_t).to(u.dtype)
+        res["total"] = res["marginal"] + res["copula"]
+        if marginal_split:
+            res["z"] = u
+            res["mixture_weights"] = mixture.weights
         return res
     # ar_spline
     res["total"] = _spline_chain_logpdf(out, yt, m, cfg) + log_jac
