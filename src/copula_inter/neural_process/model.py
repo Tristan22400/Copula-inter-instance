@@ -188,21 +188,33 @@ class TransformerNP(nn.Module):
 
 
 def _lowrank_gauss_logpdf(r: Tensor, d: Tensor, L: Tensor, mask: Tensor) -> Tensor:
-    """log N(r; 0, diag(d) + L L^T) per episode (B,), over the rows where mask is True (Woodbury)."""
-    m = mask.to(r.dtype)
-    r = r * m
-    d = torch.where(mask, d, torch.ones_like(d))
-    L = L * m.unsqueeze(-1)
+    """log N(r; 0, diag(d) + L L^T) per episode (B,), over the rows where mask is True (Woodbury).
+
+    Computed in float64 on the whitened factor D^{-1/2} L, whose capacitance I + L~^T L~ has every
+    eigenvalue >= 1: in float32 a tiny d made it numerically indefinite. An episode whose factor
+    is not finite gets NaN (the training loss skips it) instead of failing the whole batch.
+    """
+    out_dtype = r.dtype
+    m = mask.to(torch.float64)
+    r = r.double() * m
+    d = torch.where(mask, d.double(), torch.ones_like(d, dtype=torch.float64))
+    sd = d.rsqrt()
+    Lt = L.double() * (m * sd).unsqueeze(-1)
+    rt = r * sd
     rank = L.shape[-1]
-    dinv = 1.0 / d
-    A = torch.eye(rank, dtype=r.dtype, device=r.device) + L.transpose(1, 2) @ (dinv.unsqueeze(-1) * L)
-    chol = torch.linalg.cholesky(A)
-    u = (L.transpose(1, 2) @ (dinv * r).unsqueeze(-1)).squeeze(-1)
+    eye = torch.eye(rank, dtype=torch.float64, device=r.device)
+    A = eye + Lt.transpose(1, 2) @ Lt
+    chol, info = torch.linalg.cholesky_ex(A)
+    bad = info > 0
+    if bool(bad.any()):
+        chol = torch.where(bad[:, None, None], eye, chol)
+    u = (Lt.transpose(1, 2) @ rt.unsqueeze(-1)).squeeze(-1)
     w = torch.cholesky_solve(u.unsqueeze(-1), chol).squeeze(-1)
-    quad = (r.square() * dinv).sum(-1) - (u * w).sum(-1)
+    quad = rt.square().sum(-1) - (u * w).sum(-1)
     logdet = torch.log(d).sum(-1) + 2.0 * torch.log(torch.diagonal(chol, dim1=-2, dim2=-1)).sum(-1)
-    n = m.sum(-1)
-    return -0.5 * (quad + logdet + n * _LOG_2PI)
+    out = -0.5 * (quad + logdet + m.sum(-1) * _LOG_2PI)
+    out = torch.where(bad, torch.full_like(out, float("nan")), out)
+    return out.to(out_dtype)
 
 
 def _std_normal_logpdf(u: Tensor) -> Tensor:

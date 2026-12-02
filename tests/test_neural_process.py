@@ -159,3 +159,18 @@ def test_log_prob_under_bf16_autocast(head: str) -> None:
         lp = _lp(model, ep)
     assert lp["total"].dtype == torch.float32
     assert bool(torch.isfinite(lp["total"]).all())
+
+
+def test_lowrank_logpdf_stable_for_tiny_noise() -> None:
+    """A noise floor of 1e-6 with a large factor: finite in float32 inputs, and equal to the dense value."""
+    torch.manual_seed(0)
+    B, N, r = 2, 50, 8
+    d = torch.full((B, N), 1e-6)
+    L = 30.0 * torch.randn(B, N, r)
+    res = (L @ torch.randn(B, r, 1)).squeeze(-1) + 1e-3 * torch.randn(B, N)
+    mask = torch.ones(B, N, dtype=torch.bool)
+    got = _lowrank_gauss_logpdf(res, d, L, mask)
+    assert got.dtype == torch.float32 and bool(torch.isfinite(got).all())
+    S = torch.diag_embed(d.double()) + L.double() @ L.double().transpose(1, 2)
+    ref = torch.distributions.MultivariateNormal(torch.zeros(N, dtype=torch.float64), S).log_prob(res.double())
+    torch.testing.assert_close(got.double(), ref, rtol=1e-4, atol=1e-2)
