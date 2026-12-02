@@ -106,6 +106,14 @@ NP_FAMILIES: dict[str, dict[str, Any]] = {
         "default_step": 200000,
         "label": "TNP-A, spline flow (GP prior)",
     },
+    "np-gnp-gp": {"dir": "extra-baselines/np_lowrank_gp", "default_step": 200000, "label": "GNP, low-rank (GP prior)"},
+    "np-gcnp-gp": {"dir": "extra-baselines/np_gcnp_gp", "default_step": 200000, "label": "GCNP, spline (GP prior)"},
+    # TNP-A at dim 384, depth 8, 300k steps.
+    "np-tnpa-v2-gp": {
+        "dir": "extra-baselines/np_ar_spline_gp_v2",
+        "default_step": 300000,
+        "label": "TNP-A v2, spline flow (GP prior)",
+    },
     # The above, fine-tuned 10k steps on live ERA5 episodes (1990-2022 corpus).
     "np-tnpd-era5ft": {"dir": "extra-baselines/np_diag_era5ft", "default_step": 10000, "label": "TNP-D (ERA5 ft)"},
     "np-tnpa-era5ft": {
@@ -113,6 +121,8 @@ NP_FAMILIES: dict[str, dict[str, Any]] = {
         "default_step": 10000,
         "label": "TNP-A, spline flow (ERA5 ft)",
     },
+    "np-gnp-era5ft": {"dir": "extra-baselines/np_lowrank_era5ft", "default_step": 10000, "label": "GNP (ERA5 ft)"},
+    "np-gcnp-era5ft": {"dir": "extra-baselines/np_gcnp_era5ft", "default_step": 10000, "label": "GCNP (ERA5 ft)"},
 }
 
 
