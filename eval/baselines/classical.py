@@ -753,9 +753,30 @@ def _comparable_fingerprint(fingerprint: Any) -> Any:
     return out
 
 
+def _common_keys(a: Any, b: Any) -> tuple[Any, Any]:
+    """a and b restricted, at every depth, to the dict keys both have."""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return a, b
+    keys = [k for k in a if k in b]
+    pairs = {k: _common_keys(a[k], b[k]) for k in keys}
+    return {k: v[0] for k, v in pairs.items()}, {k: v[1] for k, v in pairs.items()}
+
+
 def fingerprints_match(stored: Any, current: dict) -> bool:
-    """Whether a cache entry written under fingerprint stored can serve a run with fingerprint current."""
-    return _comparable_fingerprint(stored) == _comparable_fingerprint(current)
+    """Whether a cache entry written under fingerprint stored can serve a run with fingerprint current.
+
+    The generator config (data_cfg) is compared on the keys both fingerprints record: a setting
+    added to the config after an entry was written, or removed since, does not invalidate it
+    (a key enters, and leaves, at the value that keeps the generator as it was). Every entry's
+    targets are still checked against the episode (prefit._valid_cached_entry), so a generator
+    that does change its episodes refits them. A value that differs in a shared key invalidates.
+    """
+    stored_c, current_c = _comparable_fingerprint(stored), _comparable_fingerprint(current)
+    if isinstance(stored_c, dict) and isinstance(stored_c.get("data_cfg"), dict) and "data_cfg" in current_c:
+        s_cfg, c_cfg = _common_keys(stored_c["data_cfg"], current_c["data_cfg"])
+        stored_c = {**stored_c, "data_cfg": s_cfg}
+        current_c = {**current_c, "data_cfg": c_cfg}
+    return bool(stored_c == current_c)
 
 
 def load_baseline_cache(path: str, fingerprint: dict) -> dict[str, dict]:

@@ -1,0 +1,67 @@
+# ---------------------------------------------------------------------------
+# Train a transformer neural process baseline (src/copula_inter/neural_process/) on the same
+# synthetic prior as the copula model, with the same episode loaders.
+#
+#   python -m copula_inter.train_np neural_process.head=lowrank      # Gaussian NP
+#   python -m copula_inter.train_np neural_process.head=gcnp         # Gaussian copula NP
+#   python -m copula_inter.train_np neural_process.head=gcnp_mix     # mixture of Gaussian copulas
+#   python -m copula_inter.train_np neural_process.head=diag         # TNP-D
+#   python -m copula_inter.train_np neural_process.head=ar_spline    # TNP-A, spline-flow output
+#
+# ERA5 fine-tuning from a synthetic run (live ERA5 episodes; the loader PITs them through
+# TabICL, which the NP ignores):
+#   python -m copula_inter.train_np experiment=finetune_era5 np_training.init_ckpt=<ckpt> \
+#       np_training.steps=10000 np_training.lr=1e-4
+#
+# The defaults list mirrors conf/config.yaml (it is composed first), with the plain GP prior
+# generated live: the prior the evaluated copula checkpoints were trained on and the one the
+# synthetic eval grids (conf/eval_varshape_*.yaml) draw from.
+# ---------------------------------------------------------------------------
+defaults:
+  - config
+  - override /experiment: gp
+  - _self_
+
+data:
+  # No marginal model: the NP reads raw y; z_train is the z-scored target and unused.
+  z_train_source: y_train
+  # The NP never reads the oracle matrices; skip computing them in the workers.
+  store_r_star: false
+
+training:
+  batch_size: 32
+  live_num_workers: 32
+  val_episodes: 512
+  ckpt_dir: checkpoints/extra-baselines/np-${neural_process.head}-${now:%Y%m%d-%H%M%S}
+
+wandb:
+  project: copula-inter-np
+
+neural_process:
+  head: lowrank      # diag | lowrank | gcnp | gcnp_mix | ar_spline
+  d_max: 32          # features zero-padded to this width (synthetic d ~ LogNormal(log 10, 0.4): P(d > 32) ~ 0.2%)
+  dim: 256
+  depth: 6
+  n_heads: 8
+  ff_mult: 4
+  rank: 64           # covariance rank of lowrank / gcnp
+  n_bins: 8          # spline bins of gcnp / ar_spline
+  spline_bound: 4.0
+  min_scale: 1.0e-3
+  num_components: 4      # gcnp_mix: Gaussian copulas in the mixture
+  mixture_means: false   # gcnp_mix: a latent mean per component and query (CopulaTabICL model.mixture_means)
+
+np_training:
+  steps: 200000
+  lr: 3.0e-4
+  min_lr_frac: 0.05
+  warmup_steps: 2000
+  weight_decay: 0.01
+  clip_grad_norm: 1.0
+  amp: true          # bf16 autocast for the encoder; heads and likelihoods in float32
+  log_every: 200
+  val_every: 5000
+  save_every: 10000
+  resume_ckpt: null  # continue a run (weights, optimizer, schedule, step)
+  init_ckpt: null    # start from another run's weights only (ERA5 fine-tuning)
+  device: auto

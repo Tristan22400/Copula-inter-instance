@@ -24,12 +24,23 @@ import torch
 from omegaconf import OmegaConf
 from torch import Tensor
 
+from eval.baselines.extra import (
+    expand_extra_methods,
+    expand_np_tokens,
+    extra_episode_rows,
+    is_extra_key,
+    prefit_extra_baselines,
+    prefit_np_baselines,
+)
 from eval.runners.episode_scoring import (
     _add_backend_autoregressive_log_pdfs,
+    _baseline_worker_count,
     _episode_baselines,
     _EvalContext,
     _prefit_baselines,
     _score_episode,
+    optional_rows,
+    with_optional_rows,
 )
 from eval.runners.eval_inputs import (
     _load_episodes,
@@ -44,6 +55,8 @@ from eval.runners.eval_tables import (
     _RANK_KEYS,
     _TOTAL_RANK_ORDER,
     _ar_note,
+    _extra_rows_total,
+    _extra_rows_z,
     _print_copula_efficiency,
     _print_rank_table,
     _print_table,
@@ -92,7 +105,7 @@ def _results_fingerprint(
 ) -> dict:
     """Digest of everything that determines an episode's scored results: the baseline fingerprint plus the checkpoint, marginal and CV settings."""
     ckpt = os.path.abspath(spec.ckpt) if spec.ckpt else None
-    return {
+    fp: dict[str, Any] = {
         "baseline": baseline_fp,
         "ckpt_identity": artifact_identity(ckpt),
         "z_train_source": spec.marginal.z_train_source,
@@ -118,6 +131,14 @@ def _results_fingerprint(
         "ar_max_context": spec.autoregressive.max_context if spec.autoregressive.enabled else None,
         "ar_n_episodes": spec.autoregressive.n_episodes if spec.autoregressive.enabled else None,
     }
+    # The optional rows (baselines.extra, neural_process.ckpts) are not part of it: cached episodes
+    # are completed with them on reuse (episode_scoring.with_optional_rows).
+    return fp
+
+
+def _has_optional_rows(entry: dict) -> bool:
+    """Whether a cached scored episode holds optional rows (dropped when they are no longer requested)."""
+    return any(is_extra_key(k) for k in entry.get("total_nlls", {}))
 
 
 def _baseline_cache_fingerprint(
@@ -221,16 +242,15 @@ def _report_results(
     _print_copula_efficiency(all_episode_meta)
     _print_rank_table(
         all_nlls,
-        _RANK_KEYS,
+        _RANK_KEYS + _extra_rows_z(all_nlls),
         title="Method rank — z-space copula NLL (shared ground-truth marginal)",
         z_train_source=spec.marginal.z_train_source,
     )
-    total_only = [
-        {k: m.get(k, _NAN_PARTS).get("total", float("nan")) for k, _ in _TOTAL_RANK_ORDER} for m in all_total_nlls
-    ]
+    total_order = _TOTAL_RANK_ORDER + _extra_rows_total(all_total_nlls)
+    total_only = [{k: m.get(k, _NAN_PARTS).get("total", float("nan")) for k, _ in total_order} for m in all_total_nlls]
     _print_rank_table(
         total_only,
-        _TOTAL_RANK_ORDER,
+        total_order,
         title="Method rank — total NLL, Y-space (own marginal per method)",
         z_train_source=spec.marginal.z_train_source,
     )
@@ -394,7 +414,11 @@ def run_evaluation(spec: EvalSpec) -> None:
         if results_cache is not None
         else {}
     )
-    results_entries = _load_results_cache(results_cache, results_fp) if results_cache is not None else {}
+    results_entries = (
+        _load_results_cache(results_cache, results_fp, ignore_keys=("extra", "neural_process"))
+        if results_cache is not None
+        else {}
+    )
     if spec.baselines.refresh:
         # Refitting also rescores.
         results_entries = {}
@@ -429,6 +453,7 @@ def run_evaluation(spec: EvalSpec) -> None:
         ),
         baseline_cache=baseline_cache,
         fingerprint=fingerprint,
+        cache_writable=not spec.baselines.cache_readonly,
     )
     episode_plan = _plan_episodes(
         spec,
@@ -450,6 +475,33 @@ def run_evaluation(spec: EvalSpec) -> None:
         ],
     )
     fitted = _prefit_baselines(ctx, episode_plan, cache_entries)
+    extra_base = spec.baselines.extra_cache if spec.baselines.extra_cache is not None else baseline_cache
+    extra_methods = expand_extra_methods(list(spec.baselines.extra), extra_base)
+    extra_fitted = (
+        prefit_extra_baselines(
+            extra_methods,
+            episode_plan,
+            extra_base,
+            fingerprint,
+            n_restarts=spec.baselines.extra_restarts,
+            max_iter=spec.baselines.extra_max_iter,
+            n_workers=_baseline_worker_count(spec, ctx.baseline_device),
+            refresh=spec.baselines.refresh,
+            prior_cfg=prior_cfg,
+        )
+        if extra_methods
+        else {}
+    )
+    np_tokens = expand_np_tokens(
+        list(spec.neural_process.ckpts), "era5" if spec.era5.enabled else "synthetic", extra_base
+    )
+    if np_tokens:
+        # Scored once per episode and checkpoint, cached like the statistical methods.
+        extra_fitted.update(
+            prefit_np_baselines(
+                np_tokens, episode_plan, extra_base, fingerprint, device, refresh=spec.baselines.refresh
+            )
+        )
 
     all_nlls: list[dict[str, float]] = []
     all_y_space_nlls: list[dict[str, dict[str, float]]] = []
@@ -471,6 +523,12 @@ def run_evaluation(spec: EvalSpec) -> None:
         want_plot = local_i == spec.output.plot_episode
         res_cached = results_entries.get(str(ep_i)) if results_cache is not None else None
         if res_cached is not None and not want_plot:
+            if extra_fitted or ctx.np_models or _has_optional_rows(res_cached):
+                extra = extra_episode_rows(extra_fitted, cache_key, ep) if extra_fitted else None
+                res_cached = _jsonable(with_optional_rows(res_cached, optional_rows(ctx, ep, extra)))
+                results_entries[str(ep_i)] = res_cached
+                assert results_cache is not None
+                _save_results_cache(results_cache, results_fp, results_entries)
             all_y_space_nlls.append(res_cached["y_space_nlls"])
             all_total_nlls.append(res_cached["total_nlls"])
             all_episode_meta.append(res_cached["meta"])
@@ -478,7 +536,8 @@ def run_evaluation(spec: EvalSpec) -> None:
             print(f"  ep {ep_i:04d}: reusing scored results (output.results_cache)")
             continue
 
-        score = _score_episode(ctx, ep, local_i, ep_i, fit_seed, baselines)
+        extra = extra_episode_rows(extra_fitted, cache_key, ep) if extra_fitted else None
+        score = _score_episode(ctx, ep, local_i, ep_i, fit_seed, baselines, extra)
         all_y_space_nlls.append(score.y_space_nlls)
         all_total_nlls.append(score.total_nlls)
         all_episode_meta.append(score.meta)
