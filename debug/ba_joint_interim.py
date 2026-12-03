@@ -2,6 +2,7 @@
 
 import glob
 import json
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -40,7 +41,7 @@ cols = [
 d = df.groupby(["marginal", "variant", "regime", "ds"])[[c for c in cols if c in df]].mean().reset_index()
 
 
-def gain(a, b, key, rel=True):
+def gain(a: Any, b: Any, key: str, rel: bool = True) -> Any:
     m = a.merge(b, on=["marginal", "regime", "ds"], suffixes=("_a", "_b"))
     return m, (1 - m[f"{key}_a"] / m[f"{key}_b"]) if rel else (m[f"{key}_b"] - m[f"{key}_a"])
 
@@ -61,13 +62,13 @@ for marg in sorted(d.marginal.unique()):
             _, nll = gain(v, ind, "joint_nll", rel=False)
             med, lo, hi = bootstrap_median(100 * g.to_numpy())
             x = g.to_numpy()
-            p = wilcoxon(x[x != 0], alternative="greater").pvalue if (x != 0).sum() >= 2 else float("nan")
+            pval = wilcoxon(x[x != 0], alternative="greater").pvalue if (x != 0).sum() >= 2 else float("nan")
             r = {
                 "vs indep": var,
                 "n": len(x),
                 "ES gain % med [CI]": f"{med:+.3f} [{lo:+.3f},{hi:+.3f}]",
                 "ES wins": f"{(x > 0).sum()}/{len(x)}",
-                "p (1-sided)": f"{p:.3g}",
+                "p (1-sided)": f"{pval:.3g}",
                 "NLL gain med": f"{np.median(nll):+.4f}",
                 "NLL wins": f"{(nll > 0).sum()}/{len(x)}",
             }

@@ -33,7 +33,11 @@ REFS = ("gp_laplace", "gp_evidence")
 
 def _rows(eps: list[dict]) -> list[str]:
     np_rows = sorted({k for e in eps for k in e["total_nlls"] if k.startswith("np_")})
-    oracle = [k for k in ("oracle_posterior",) if any(math.isfinite(e["total_nlls"].get(k, {}).get("total", math.nan)) for e in eps)]
+    oracle = [
+        k
+        for k in ("oracle_posterior",)
+        if any(math.isfinite(e["total_nlls"].get(k, {}).get("total", math.nan)) for e in eps)
+    ]
     return ROWS + np_rows + oracle
 
 
@@ -60,7 +64,11 @@ def summarize(protocol: str) -> None:
             r = np.array([e["total_nlls"].get(ref, {}).get("total", math.nan) for e in eps], dtype=float)
             both = ok & np.isfinite(r)
             d = vals[both] - r[both]
-            line += f"{d.mean():>+10.4f}±{d.std(ddof=1) / math.sqrt(max(1, both.sum())):<7.4f}" if both.sum() > 1 else f"{'':>18}"
+            line += (
+                f"{d.mean():>+10.4f}±{d.std(ddof=1) / math.sqrt(max(1, int(both.sum()))):<7.4f}"
+                if both.sum() > 1
+                else f"{'':>18}"
+            )
         print(line)
 
 
