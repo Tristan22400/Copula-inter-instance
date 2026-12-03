@@ -260,6 +260,16 @@ TabICLv2 regressor) and validates on `data/tabiclv2_val_split4_filtered/pit`. Th
 from the TabICL marginal: the analytic PIT is refused because it would use the SCM
 mechanism. `experiment=gp` goes back to the plain GP prior, generated live.
 
+**Shapes of SCM datasets.** The `data.P_*`, `data.N_*` and `data.d_features*` values in an SCM
+dataset's `manifest.json` are the GP defaults (P=32, N=256) and are ignored: with
+`scm_residual.prior_shapes=true` each shard draws its own P (log-uniform on
+`scm_residual.prior_P_min`..`prior_P_max`), N = 1024 − P and d from TabICLv2's prior, shared by
+the shard's episodes. The manifest is digest-pinned, so read the real P, N, d from the shards.
+`tabiclv2_logp_split4_filtered` (train) and `tabiclv2_val_split4_filtered` (validation) use
+P in [10, 1000]; `data/bench_v1/scm/*` has P in [10, 984] (`prior_P_*` in its manifest, not its
+`P_min=8, P_max=512`), 100 one-episode shards per split mode. `data/bench_v1/gp/*` is a GP
+dataset: P in [8, 512], N in [40, 512] as its manifest says.
+
 ```bash
 # Pilot: a small on-disk dataset, then a bounded run on it
 python -m copula_inter.generate_pit_dataset data.n_tasks=512 data.dataset_dir=./data/scm_pilot
