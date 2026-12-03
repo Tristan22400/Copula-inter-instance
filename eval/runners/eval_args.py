@@ -241,7 +241,8 @@ class BaselineSpec:
     cache_readonly: bool = False
     # Optional statistical baselines (eval/baselines/statistical.py STAT_METHODS), each cached in
     # its own <cache>.extra-<method>.d beside the classical cache, which they never touch.
-    extra: list[str] = field(default_factory=list)
+    # "auto": the methods whose cache already exists there (saved fits only; nothing new is fitted).
+    extra: list[str] = field(default_factory=lambda: ["auto"])
     # L-BFGS restarts per kernel family and iterations per restart of those fits.
     # Base path of those per-method caches (<extra_cache>.extra-<method>.d); null: the cache above.
     extra_cache: str | None = None
@@ -255,9 +256,11 @@ class NeuralProcessSpec:
 
     ckpts: "<label>=<ckpt>" or "<ckpt>" tokens (a path or an NP_FAMILIES name[:step]); each
     gives a row np_<label> in the TOTAL tables (and the z-space table for Gaussian-copula heads).
+    "auto" (the default): every registered NP of the run's domain (era5 or synthetic). Scores are
+    cached beside baselines.cache; with caching off "auto" adds nothing.
     """
 
-    ckpts: list[str] = field(default_factory=list)
+    ckpts: list[str] = field(default_factory=lambda: ["auto"])
 
 
 @dataclass
@@ -423,7 +426,7 @@ def validate_eval_spec(spec: EvalSpec) -> None:
     check_choice("autoregressive.order", spec.autoregressive.order, AR_ORDERS)
     from eval.baselines.statistical import STAT_METHODS
 
-    check_choices("baselines.extra", spec.baselines.extra, STAT_METHODS)
+    check_choices("baselines.extra", spec.baselines.extra, (*STAT_METHODS, "auto"))
     if len(set(spec.baselines.extra)) != len(spec.baselines.extra):
         raise ValueError(f"baselines.extra lists a method twice: {spec.baselines.extra}")
     check_choice("autoregressive.conditioning", spec.autoregressive.conditioning, AR_CONDITIONINGS)

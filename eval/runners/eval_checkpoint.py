@@ -24,7 +24,14 @@ import torch
 from omegaconf import OmegaConf
 from torch import Tensor
 
-from eval.baselines.extra import extra_episode_rows, is_extra_key, load_np_models, prefit_extra_baselines
+from eval.baselines.extra import (
+    expand_extra_methods,
+    expand_np_tokens,
+    extra_episode_rows,
+    is_extra_key,
+    prefit_extra_baselines,
+    prefit_np_baselines,
+)
 from eval.runners.episode_scoring import (
     _baseline_worker_count,
     _episode_baselines,
@@ -458,11 +465,13 @@ def run_evaluation(spec: EvalSpec) -> None:
         min_test_points=min_test_points,
     )
     fitted = _prefit_baselines(ctx, episode_plan, cache_entries)
+    extra_base = spec.baselines.extra_cache if spec.baselines.extra_cache is not None else baseline_cache
+    extra_methods = expand_extra_methods(list(spec.baselines.extra), extra_base)
     extra_fitted = (
         prefit_extra_baselines(
-            list(spec.baselines.extra),
+            extra_methods,
             episode_plan,
-            spec.baselines.extra_cache if spec.baselines.extra_cache is not None else baseline_cache,
+            extra_base,
             fingerprint,
             n_restarts=spec.baselines.extra_restarts,
             max_iter=spec.baselines.extra_max_iter,
@@ -470,11 +479,19 @@ def run_evaluation(spec: EvalSpec) -> None:
             refresh=spec.baselines.refresh,
             prior_cfg=prior_cfg,
         )
-        if spec.baselines.extra
+        if extra_methods
         else {}
     )
-    if spec.neural_process.ckpts:
-        ctx.np_models = load_np_models(list(spec.neural_process.ckpts), device)
+    np_tokens = expand_np_tokens(
+        list(spec.neural_process.ckpts), "era5" if spec.era5.enabled else "synthetic", extra_base
+    )
+    if np_tokens:
+        # Scored once per episode and checkpoint, cached like the statistical methods.
+        extra_fitted.update(
+            prefit_np_baselines(
+                np_tokens, episode_plan, extra_base, fingerprint, device, refresh=spec.baselines.refresh
+            )
+        )
 
     all_nlls: list[dict[str, float]] = []
     all_y_space_nlls: list[dict[str, dict[str, float]]] = []

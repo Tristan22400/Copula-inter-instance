@@ -783,14 +783,25 @@ and raise an error rather than silently dropping the row.
 
 ### Statistical and neural-process baselines
 
-Two optional groups of rows, off by default. They join the z-space table (when the method's
-copula is Gaussian), the TOTAL table and both rank tables, but not the nested-CV
+Two groups of rows beside the classical baselines. They join the z-space table (when the
+method's copula is Gaussian), the TOTAL table and both rank tables, but not the nested-CV
 best-of-baselines selection.
+
+Both default to `auto`, so a standard protocol shows them like the classical rows without
+refitting anything:
+- `baselines.extra=[auto]` reuses every statistical method whose cache already exists beside
+  `baselines.cache` and fits nothing new. The caches of the standard protocols are in place:
+  `gp_posterior_full_linear/varshape_*` and ERA5 `tabiclv2_prior_era5/ft-tabicl-25k`, 500 episodes each.
+- `neural_process.ckpts=[auto]` scores every registered NP of the run's domain
+  (`checkpoint_registry.np_auto_families`: the GP- and SCM-prior models on synthetic episodes,
+  the ERA5 fine-tunes with `era5.enabled=true`). Each checkpoint's scores are cached in
+  `<baselines.cache>.extra-np_<label>-<checkpoint digest>.d`, so an episode is scored once per checkpoint.
+- With `baselines.cache=null` both add nothing; pass explicit lists, or `[]` to switch them off.
 
 ```bash
 python -m eval.runners.eval_checkpoint ckpt=<ckpt> 'baselines.extra=[kriging_reml,warped_gp,tprocess,gp_bayes_is]'
 python -m eval.runners.eval_checkpoint ckpt=<ckpt> 'neural_process.ckpts=["gnp=<np ckpt>","gcnp=<np ckpt>"]'
-./scripts/eval_extra_baselines.sh varshape_rbf 'neural_process.ckpts=["gnp=<np ckpt>"]'   # a standard protocol
+./scripts/eval_extra_baselines.sh varshape_rbf   # a standard protocol, every cached method and registered NP
 ```
 
 | Row | Model (eval/baselines/statistical.py) | R? |
@@ -805,12 +816,13 @@ objective and uses the classical GP-MLE hyperpriors. It is cached in its own dir
 `<baselines.extra_cache or baselines.cache>.extra-<method>.d`, keyed on the episode identity and
 its own settings: turning a method on, or adding one, refits nothing already cached.
 `baselines.cache_readonly=true` reads the classical cache without adding shards to it;
-`scripts/eval_extra_baselines.sh` uses it to score the standard protocols
-(`gp_posterior_full_linear/varshape_*`, ERA5 `tabiclv2_prior_era5/ft-tabicl-25k`) from another
-task's cache and writes under `eval/results/extra-baselines/<protocol>/`.
+`scripts/eval_extra_baselines.sh` uses it on the standard protocols
+(`gp_posterior_full_linear/varshape_*`, ERA5 `tabiclv2_prior_era5/ft-tabicl-25k`): the method and
+NP caches it fills sit beside the protocol's cache, and its results go under
+`eval/results/extra-baselines/<protocol>/`.
 
 `neural_process.ckpts` takes `<label>=<ckpt>` tokens (a path, or an `NP_FAMILIES` name[:step]);
-each gives a row `np_<label>`. Train them with:
+each gives a row `np_<label>` (labelled with the `NP_FAMILIES` label for registered models). Train them with:
 
 ```bash
 python -m copula_inter.train_np neural_process.head=lowrank      # Gaussian NP, y_Q ~ N(mu, diag(d) + L L^T)

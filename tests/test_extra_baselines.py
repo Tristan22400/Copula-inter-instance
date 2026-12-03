@@ -193,3 +193,74 @@ def test_warp_tails_are_not_lighter_than_gaussian() -> None:
     y = torch.tensor([1e3], dtype=torch.float64)
     g, _ = _sinh_arcsinh(y, w)
     assert float(g) <= 1e3 * 1.01
+
+
+def test_np_scores_are_cached_once_per_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import copula_inter.neural_process.checkpoint as np_ckpt
+    from copula_inter.neural_process.model import NPConfig, TransformerNP
+
+    torch.manual_seed(0)
+    ckpt = str(tmp_path / "np" / "step_0000001.pt")
+    np_ckpt.save_np_checkpoint(
+        ckpt, TransformerNP(NPConfig(head="gcnp", d_max=4, dim=16, depth=1, n_heads=2, rank=2)), 1
+    )
+    loads: list[str] = []
+    real_load = np_ckpt.load_np
+
+    def counting_load(path: str, device: str | torch.device = "cpu") -> Any:
+        loads.append(path)
+        return real_load(path, device)
+
+    monkeypatch.setattr(np_ckpt, "load_np", counting_load)
+    plan = [_Planned(i, i, f"live:seed42:idx{i}", _gp_episode(P=12, N=6, seed=i), 7 + i) for i in range(2)]
+    base_cache = str(tmp_path / "baseline_cache.pt")
+    base_fp: dict[str, Any] = {"data_cfg": {"a": 1}, "seed": 42, "live_generate": True}
+    dev = torch.device("cpu")
+
+    out = extra.prefit_np_baselines([f"t={ckpt}"], plan, base_cache, base_fp, dev)
+    assert loads == [ckpt] and set(out["np_t"]) == {p.cache_key for p in plan}
+    (cache_dir,) = [d for d in os.listdir(tmp_path) if d.startswith("baseline_cache.pt.extra-np_t-")]
+    assert cache_dir.endswith(".d")
+    # Second run: every episode comes from the cache, the checkpoint is not even loaded.
+    loads.clear()
+    out2 = extra.prefit_np_baselines([f"t={ckpt}"], plan, base_cache, base_fp, dev)
+    assert loads == []
+    for key in out["np_t"]:
+        assert out2["np_t"][key]["y_nlls"] == out["np_t"][key]["y_nlls"]
+    nlls, R, y = extra.extra_episode_rows(out2, plan[0].cache_key, plan[0].ep)
+    assert set(nlls) == set(R) == set(y) == {"np_t"}
+    assert math.isfinite(y["np_t"]["total"])
+    # New weights under the same label: a separate cache, everything rescored.
+    torch.manual_seed(1)
+    np_ckpt.save_np_checkpoint(
+        ckpt, TransformerNP(NPConfig(head="gcnp", d_max=4, dim=16, depth=1, n_heads=2, rank=2)), 1
+    )
+    extra.prefit_np_baselines([f"t={ckpt}"], plan, base_cache, base_fp, dev)
+    assert loads == [ckpt]
+
+
+def test_auto_expands_to_saved_methods_and_registered_nps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base_cache = str(tmp_path / "baseline_cache.pt")
+    assert extra.expand_extra_methods(["auto"], base_cache) == []
+    os.makedirs(f"{base_cache}.extra-tprocess.d")
+    assert extra.expand_extra_methods(["auto"], base_cache) == ["tprocess"]
+    assert extra.expand_extra_methods(["auto"], None) == []
+    assert extra.expand_extra_methods(["kriging_reml"], base_cache) == ["kriging_reml"]
+
+    present = str(tmp_path / "a.pt")
+    Path(present).write_bytes(b"")
+    monkeypatch.setattr(extra, "np_auto_families", lambda domain: ["np-a-gp", "np-b-gp"])
+    monkeypatch.setattr(extra, "resolve_np_checkpoint", lambda f: present if f == "np-a-gp" else str(tmp_path / "b.pt"))
+    assert extra.expand_np_tokens(["auto"], "synthetic", base_cache) == ["a-gp=np-a-gp"]
+    assert extra.expand_np_tokens(["auto"], "synthetic", None) == []
+    assert extra.expand_np_tokens(["x=y.pt"], "synthetic", base_cache) == ["x=y.pt"]
+
+
+def test_registered_np_families_have_a_domain_and_label() -> None:
+    from copula_inter.checkpoint_registry import NP_DOMAINS, NP_FAMILIES, np_auto_families
+
+    for name, entry in NP_FAMILIES.items():
+        assert entry["domain"] in NP_DOMAINS and entry["label"], name
+    assert "np-gcnp-scm" in np_auto_families("synthetic") and "np-gcnp-era5ft" in np_auto_families("era5")
+    assert "np-gcnp-mix-gp" not in np_auto_families("synthetic")
+    assert extra.extra_row_label("np_gcnp-scm") == "Neural process: GCNP, spline (SCM prior)"

@@ -12,9 +12,14 @@ Two kinds, both switched on by eval_checkpoint settings:
 
     neural_process.ckpts=[<label>=<ckpt>, ...]
         Amortized TransformerNP checkpoints (copula_inter.neural_process), scored on the
-        evaluation device; rows are named np_<label>. They depend on a checkpoint, like
-        the icl row; they are recomputed on every run, also for episodes the results cache
-        already scored (which keep their other rows), so a new NP checkpoint rescores nothing else.
+        evaluation device; rows are named np_<label>. Each checkpoint's scores are cached
+        like a statistical method, in <baselines.cache>.extra-np_<label>-<ckpt digest>.d, so
+        an episode is scored once per checkpoint; a new NP checkpoint rescores nothing else.
+
+Both lists accept "auto" (their default): the statistical methods whose cache already exists
+beside baselines.cache (saved fits are reused, nothing new is fitted), and the registered NPs
+of the run's domain (checkpoint_registry.np_auto_families) whose checkpoint exists. With
+caching off (baselines.cache=null) "auto" adds nothing.
 
 Rows come back as eval_baselines_episode does: (copula NLL vs the shared z_test, R,
 per-point Y-space parts in the episode's y units). Methods without a Gaussian copula
@@ -33,8 +38,9 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import Tensor
 
+from copula_inter.artifacts import artifact_identity, canonical_digest
 from copula_inter.baselines.gp_mle import _DEFAULT_PRIOR_CFG
-from copula_inter.checkpoint_registry import resolve_np_checkpoint
+from copula_inter.checkpoint_registry import NP_FAMILIES, np_auto_families, resolve_np_checkpoint
 from eval.baselines.classical import corr_nll_single, load_baseline_cache, save_baseline_entry
 from eval.baselines.prefit import (
     _pool_decode_tensors,
@@ -51,9 +57,12 @@ if TYPE_CHECKING:
     from copula_inter.neural_process.model import TransformerNP
 
 __all__ = [
+    "AUTO",
     "EXTRA_ALGO_VERSIONS",
     "EXTRA_LABELS",
     "STAT_METHODS",
+    "expand_extra_methods",
+    "expand_np_tokens",
     "extra_cache_path",
     "extra_episode_rows",
     "extra_fingerprint",
@@ -63,7 +72,12 @@ __all__ = [
     "load_np_models",
     "np_episode_rows",
     "prefit_extra_baselines",
+    "prefit_np_baselines",
 ]
+
+AUTO = "auto"
+# Bump when NP scoring changes in a way the checkpoint digest does not capture (rescores every NP).
+NP_SCORE_VERSION = 1
 
 # Per method: bump when its fit changes in a way its settings do not capture (refits that method only).
 EXTRA_ALGO_VERSIONS = {"kriging_reml": 2, "warped_gp": 2, "tprocess": 1, "gp_bayes_is": 1}
@@ -99,12 +113,42 @@ def is_extra_key(key: str) -> bool:
 
 
 def extra_row_label(key: str) -> str:
-    """Table label of an optional row."""
+    """Table label of an optional row (registered NPs show their NP_FAMILIES label)."""
     if key in EXTRA_LABELS:
         return EXTRA_LABELS[key]
     if key.startswith("np_"):
-        return f"Neural process: {key[3:]}"
+        family = NP_FAMILIES.get(f"np-{key[3:]}")
+        return f"Neural process: {family['label'] if family else key[3:]}"
     return key
+
+
+def expand_extra_methods(methods: list[str], base_cache: str | None) -> list[str]:
+    """baselines.extra with "auto" replaced by the methods whose cache exists beside base_cache."""
+    if AUTO not in methods:
+        return list(methods)
+    out = [m for m in methods if m != AUTO]
+    if base_cache is not None:
+        for m in STAT_METHODS:
+            path = extra_cache_path(base_cache, m)
+            if m not in out and path is not None and (os.path.isdir(f"{path}.d") or os.path.isfile(path)):
+                out.append(m)
+    return out
+
+
+def expand_np_tokens(tokens: list[str], domain: str, base_cache: str | None) -> list[str]:
+    """neural_process.ckpts with "auto" replaced by "<label>=<family>" for the registered NPs of
+    this domain whose checkpoint exists (nothing when caching is off)."""
+    if AUTO not in tokens:
+        return list(tokens)
+    out = [t for t in tokens if t != AUTO]
+    if base_cache is None:
+        return out
+    for family in np_auto_families(domain):
+        if os.path.isfile(resolve_np_checkpoint(family)):
+            out.append(f"{family.removeprefix('np-')}={family}")
+        else:
+            print(f"  [neural_process] auto: {family} has no checkpoint at {resolve_np_checkpoint(family)}; skipped")
+    return out
 
 
 def extra_cache_path(base_cache: str | None, method: str) -> str | None:
@@ -285,6 +329,74 @@ def load_np_models(tokens: list[str], device: torch.device) -> dict[str, Transfo
         models[key] = model
         print(f"  [neural_process] {key}: head={model.cfg.head} d_max={model.cfg.d_max} from {path}")
     return models
+
+
+def _np_entry(rows: _BaselineResults, key: str, ep: dict) -> dict:
+    """A cache entry (the extra-method layout) from np_episode_rows for one NP."""
+    nlls, R_dict, y_nlls = rows
+    return {
+        "nlls": {key: nlls.get(key, float("nan"))},
+        "R_dict": {key: R_dict[key].cpu()} if key in R_dict else {},
+        "y_nlls": {key: y_nlls.get(key, NAN_PARTS.copy())},
+        "info": {},
+        "episode_digest": episode_digest(ep),
+        "episode_targets": episode_targets(ep),
+    }
+
+
+def prefit_np_baselines(
+    tokens: list[str],
+    episode_plan: list[Any],
+    base_cache: str | None,
+    base_fp: dict,
+    device: torch.device,
+    refresh: bool = False,
+    writable: bool = True,
+) -> dict[str, dict[str, dict]]:
+    """{np_<label>: {cache_key: entry}} for every planned episode: cached scores, then the rest.
+
+    The cache of one checkpoint is <base_cache>.extra-np_<label>-<digest>, its fingerprint the
+    episode identity plus the checkpoint's content digest, so it is shared by every eval of the
+    same episodes and never confused with another checkpoint under the same label.
+    """
+    from copula_inter.neural_process.checkpoint import load_np
+
+    out: dict[str, dict[str, dict]] = {}
+    for token in tokens:
+        label, ckpt = _parse_np_token(token)
+        path = resolve_np_checkpoint(ckpt)
+        key = f"np_{label}"
+        if key in out:
+            raise ValueError(f"duplicate neural-process label {label!r}")
+        ident = artifact_identity(path)
+        fp = {k: base_fp[k] for k in _EPISODE_IDENTITY_KEYS if k in base_fp}
+        fp.update({"extra_method": key, "np_ckpt": ident, "np_score_version": NP_SCORE_VERSION})
+        cache = None if base_cache is None else f"{base_cache}.extra-{key}-{canonical_digest(ident)[:10]}"
+        entries = load_baseline_cache(cache, fp) if (cache is not None and not refresh) else {}
+        scored: dict[str, dict] = {}
+        for p in episode_plan:
+            entry = _valid_cached_entry(
+                entries, p.cache_key, p.ep_i, frozenset({key}), digest=episode_digest(p.ep), ep=p.ep
+            )
+            if entry is not None:
+                scored[p.cache_key] = entry
+        pending = [p for p in episode_plan if p.cache_key not in scored]
+        print(
+            f"\nNeural process {key}: {len(scored)} episode(s) reused from cache"
+            + (f" ({cache}.d)" if cache else "")
+            + f", {len(pending)} to score"
+        )
+        if pending:
+            model = load_np(path, device)
+            print(f"  [neural_process] {key}: head={model.cfg.head} d_max={model.cfg.d_max} from {path}")
+            for p in pending:
+                entry = _np_entry(np_episode_rows({key: model}, p.ep, device), key, p.ep)
+                scored[p.cache_key] = entry
+                if cache is not None and writable:
+                    save_baseline_entry(cache, fp, p.cache_key, entry)
+            del model
+        out[key] = scored
+    return out
 
 
 @torch.no_grad()
