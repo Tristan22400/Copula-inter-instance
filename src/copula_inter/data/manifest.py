@@ -113,7 +113,8 @@ def ensure_manifest(directory: str | os.PathLike[str], spec: dict) -> dict:
             os.unlink(temporary)
     with path.open(encoding="utf-8") as source:
         existing = json.load(source)
-    if existing != candidate:
+    # Only schema/spec/digest are the identity; other top-level keys (e.g. "notes") are free text.
+    if {key: existing.get(key) for key in candidate} != candidate:
         if _matches_without_n_tasks(existing, spec):
             return existing
         raise ValueError(
