@@ -143,3 +143,27 @@ def test_y_train_input_rejects_unknown_mode(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(mdl.copula_backbones, "strip_decoder", lambda _: 5)
     with pytest.raises(ValueError, match="y_train_input"):
         mdl.CopulaTabICL(_RecordBackbone(), 2, y_train_input="both")
+
+
+@pytest.mark.parametrize(("saved", "expected"), [(None, "none"), ("none", "none"), ("replace", "replace")])
+def test_resume_keeps_the_checkpoints_y_train_input(tmp_path: Any, saved: str | None, expected: str) -> None:
+    from omegaconf import OmegaConf
+
+    from copula_inter.training.setup import prepare_training_inputs
+
+    model_cfg: dict[str, Any] = {"rank": 2}
+    if saved is not None:
+        model_cfg["y_train_input"] = saved
+    ckpt = tmp_path / "step_0000010.pt"
+    torch.save({"cfg": OmegaConf.create({"model": model_cfg}), "step": 10}, ckpt)
+    cfg = OmegaConf.create({"model": {"y_train_input": "replace"}, "training": {"resume_ckpt": str(ckpt)}})
+    prepare_training_inputs(cfg)
+    assert cfg.model.y_train_input == expected
+
+
+def test_config_default_conditions_on_y_train() -> None:
+    from omegaconf import OmegaConf
+
+    from copula_inter.paths import REPO_ROOT
+
+    assert OmegaConf.load(REPO_ROOT / "conf" / "config.yaml").model.y_train_input == "replace"

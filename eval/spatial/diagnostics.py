@@ -136,9 +136,14 @@ def load_marginal_tabicl(cfg: DictConfig, device: str) -> TabICL | None:
 
 
 def _forward_correlation(
-    model: CopulaTabICL, device: Device, x_train_norm: np.ndarray, z_train: np.ndarray, x_test_norm: np.ndarray
+    model: CopulaTabICL,
+    device: Device,
+    x_train_norm: np.ndarray,
+    z_train: np.ndarray,
+    x_test_norm: np.ndarray,
+    y_train: np.ndarray,
 ) -> np.ndarray:
-    """Model forward (x_train, z_train, x_test) -> dense Sigma."""
+    """Model forward (x_train, z_train or y_train per model.y_train_input, x_test) -> dense Sigma."""
     import torch
 
     from copula_inter.copula.model import build_copula
@@ -146,7 +151,8 @@ def _forward_correlation(
     x_train_t = torch.as_tensor(x_train_norm, dtype=torch.float32, device=device).unsqueeze(0)
     x_test_t = torch.as_tensor(x_test_norm, dtype=torch.float32, device=device).unsqueeze(0)
     z_train_t = torch.as_tensor(z_train, dtype=torch.float32, device=device).unsqueeze(0)
-    batch = {"x_train": x_train_t, "x_test": x_test_t, "z_train": z_train_t}
+    y_train_t = torch.as_tensor(y_train, dtype=torch.float32, device=device).unsqueeze(0)
+    batch = {"x_train": x_train_t, "x_test": x_test_t, "z_train": z_train_t, "y_train": y_train_t}
 
     with torch.no_grad():
         out = model(batch)
@@ -163,7 +169,7 @@ def extract_model_dummy_context_correlation(model: CopulaTabICL, device: Device,
 
     x_train_norm = np.zeros((1, coords_test.shape[1]), dtype=np.float64)
     z_train = np.zeros(1, dtype=np.float64)
-    return _forward_correlation(model, device, x_train_norm, z_train, x_test_norm)
+    return _forward_correlation(model, device, x_train_norm, z_train, x_test_norm, np.zeros(1))
 
 
 def extract_model_context_correlation(
@@ -180,7 +186,7 @@ def extract_model_context_correlation(
 
     x_train_norm, x_test_norm = normalize_features(context_coords, coords_test)
     z_train = compute_context_z_train(x_train_norm, context_values, tabicl_marginal, device, k_folds)
-    return _forward_correlation(model, device, x_train_norm, z_train, x_test_norm)
+    return _forward_correlation(model, device, x_train_norm, z_train, x_test_norm, np.asarray(context_values))
 
 
 def _exact_gp_loo_z_train(K_ff: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -207,7 +213,7 @@ def extract_model_true_z_train_correlation(
 
     x_train_norm, x_test_norm = normalize_features(context_coords, coords_test)
     z_train_true = _exact_gp_loo_z_train(K_ff_context, context_values)
-    return _forward_correlation(model, device, x_train_norm, z_train_true, x_test_norm)
+    return _forward_correlation(model, device, x_train_norm, z_train_true, x_test_norm, np.asarray(context_values))
 
 
 def sample_simple_kernel_covariance(

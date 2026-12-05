@@ -189,6 +189,20 @@ def get_gpu_peak_flops(device: int = 0) -> float:
     return _GPU_PEAK_FLOPS_DEFAULT
 
 
+def _inherit_y_train_input(cfg: DictConfig, ckpt_path: str) -> None:
+    """Keep the resumed checkpoint's model.y_train_input: its weights were trained on that input.
+
+    A checkpoint saved without the key predates it and conditioned on the PIT z_train ("none").
+    """
+    saved = torch.load(ckpt_path, map_location="cpu", weights_only=False).get("cfg")
+    saved_model = (saved.get("model") if saved is not None else None) or {}
+    mode = str(saved_model.get("y_train_input", "none"))
+    current = str(cfg.model.get("y_train_input", "none"))
+    if mode != current:
+        print(f"[train] model.y_train_input={mode!r} from the resumed checkpoint (config had {current!r}).")
+        OmegaConf.update(cfg, "model.y_train_input", mode, force_add=True)
+
+
 def prepare_training_inputs(cfg: DictConfig) -> str | None:
     """Resolve the resume checkpoint and validate ERA5 input paths before starting a run."""
     t = cfg.training
@@ -200,6 +214,7 @@ def prepare_training_inputs(cfg: DictConfig) -> str | None:
         if not os.path.isfile(resolved):
             raise FileNotFoundError(f"training.resume_ckpt not found: {resolved}")
         t.resume_ckpt = resolved
+        _inherit_y_train_input(cfg, resolved)
 
     if bool(t.get("live_generation", False)) and t.get("live_source", "gp") == "era5":
         for key in ("corpus_dir", "val_corpus_dir"):

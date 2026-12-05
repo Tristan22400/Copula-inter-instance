@@ -193,8 +193,12 @@ def get_test_copula(
     X_train: np.ndarray,
     Z_train: np.ndarray,
     X_test: np.ndarray,
+    Y_train: np.ndarray | None = None,
 ) -> GaussianCopulaMixture:
-    """Normalized component factors and logits for one episode, on the model's device."""
+    """Normalized component factors and logits for one episode, on the model's device.
+
+    Y_train (raw context targets) is required by models trained with model.y_train_input != "none".
+    """
     device = next(copula_model.parameters()).device
     dtype = next(copula_model.parameters()).dtype
 
@@ -203,6 +207,8 @@ def get_test_copula(
     z_train_t = torch.as_tensor(np.asarray(Z_train), dtype=dtype, device=device).unsqueeze(0)
 
     batch = {"x_train": x_train_t, "x_test": x_test_t, "z_train": z_train_t}
+    if Y_train is not None:
+        batch["y_train"] = torch.as_tensor(np.asarray(Y_train), dtype=dtype, device=device).unsqueeze(0)
     out = copula_model(batch)
     return build_copula(
         out,
@@ -216,9 +222,10 @@ def get_test_correlation(
     X_train: np.ndarray,
     Z_train: np.ndarray,
     X_test: np.ndarray,
+    Y_train: np.ndarray | None = None,
 ) -> np.ndarray:
     """Weighted latent correlation summary with a unit diagonal."""
-    Sigma = get_test_copula(copula_model, X_train, Z_train, X_test).correlation_summary()
+    Sigma = get_test_copula(copula_model, X_train, Z_train, X_test, Y_train).correlation_summary()
     R = Sigma[0].cpu().numpy()
     R = 0.5 * (R + R.T)
     np.fill_diagonal(R, 1.0)

@@ -88,7 +88,7 @@ def run_episode(
     Z_train = tabicl_loo_pit(tabicl_reg, X_train_n, y_train, probs, k_folds=10, seed=seed)
 
     R_independent = independent.get_correlation(n_test)
-    copula = get_test_copula(copula_model, X_train_n, Z_train, X_test_n)
+    copula = get_test_copula(copula_model, X_train_n, Z_train, X_test_n, y_train)
     R_copula = copula.correlation_summary()[0].cpu().numpy()
     R_copula = 0.5 * (R_copula + R_copula.T)
     np.fill_diagonal(R_copula, 1.0)

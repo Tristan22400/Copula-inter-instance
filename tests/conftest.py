@@ -98,6 +98,8 @@ def make_batch(B: int = 2, P: int = 10, N: int = 5, d_x: int = 1) -> dict:
     return {
         "x_train": torch.randn(B, P, d_x),
         "z_train": torch.randn(B, P),
+        # Raw context targets: what the copula conditions on under the default model.y_train_input=replace.
+        "y_train": 3.0 + 2.0 * torch.randn(B, P),
         "x_test": torch.randn(B, N, d_x),
         "z_test": torch.randn(B, N),
         "train_mask": torch.ones(B, P, dtype=torch.bool),

@@ -9,6 +9,7 @@ from typing import Any
 
 import hydra
 import pytest
+import torch
 from hydra.core.global_hydra import GlobalHydra
 
 from copula_inter.config_path import config_dir
@@ -171,7 +172,8 @@ def test_scm_residual_prior_is_the_default_on_its_saved_dataset() -> None:
 
 def test_finetune_inputs_are_checked_before_startup(tmp_path: Path) -> None:
     checkpoint = tmp_path / "source.pt"
-    checkpoint.write_bytes(b"checkpoint")
+    # Resuming reads the checkpoint's model.y_train_input (absent here: a z_train-conditioned run).
+    torch.save({"cfg": {"model": {}}, "step": 0}, checkpoint)
     corpus = tmp_path / "corpus"
     corpus.mkdir()
     cfg = _compose_train(

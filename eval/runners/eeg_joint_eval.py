@@ -276,11 +276,11 @@ def _pit(
 
 
 def _copula_factor(
-    cop: CopulaTabICL, x_tr: torch.Tensor, z_tr: torch.Tensor, x_te: torch.Tensor
+    cop: CopulaTabICL, x_tr: torch.Tensor, z_tr: torch.Tensor, x_te: torch.Tensor, y_tr: torch.Tensor
 ) -> GaussianCopulaMixture:
     from copula_inter.copula.model import build_copula
 
-    out = cop({"x_train": x_tr, "x_test": x_te, "z_train": z_tr.float()})
+    out = cop({"x_train": x_tr, "x_test": x_te, "z_train": z_tr.float(), "y_train": y_tr.float()})
     return build_copula(
         {key: value.float() for key, value in out.items()},
         jitter=cop.sigma_jitter,
@@ -464,7 +464,7 @@ def _score_unit(spec: EegJointEvalSpec, unit: _Unit, models: _Models, dev: torch
         B, N = y_te.shape
         with torch.no_grad():
             pit = _pit(models, x_tr, y_tr, x_te, y_te, spec.k_folds, seed=spec.seed + b_no)
-            prediction = _copula_factor(models.copula, x_tr, pit["z_train"], x_te)
+            prediction = _copula_factor(models.copula, x_tr, pit["z_train"], x_te, y_tr)
         z = pit["z_test"].float()
         log_pdf = pit["log_pdf_test"].double().cpu().numpy()
         summed_nll = -copula_log_density(prediction, z, torch.ones_like(z, dtype=torch.bool))
@@ -640,7 +640,7 @@ def _timing(spec: EegJointEvalSpec, models: _Models, data_dir: str, dev: torch.d
         def copula() -> torch.Tensor:
             with torch.no_grad():
                 pit = _pit(models, x_tr, y_tr, x_te, y_te, spec.k_folds, seed=spec.seed)
-                prediction = _copula_factor(models.copula, x_tr, pit["z_train"], x_te)
+                prediction = _copula_factor(models.copula, x_tr, pit["z_train"], x_te, y_tr)
                 q, lv = _quantiles(models, x_tr, y_tr, x_te)
                 zs = prediction.sample(S)
                 return _inverse_cdf(q, lv, torch.special.ndtr(zs.double()))

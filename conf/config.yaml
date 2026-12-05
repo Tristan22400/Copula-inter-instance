@@ -34,9 +34,12 @@ model:
   # Feed the backbone the frozen marginal's mean/log-spread at every row (two extra columns).
   marginal_features: false
   marginal_features_ckpt: null  # TabICL checkpoint for those columns; null = the PIT checkpoint
-  # Per-episode z-scored raw y_train for the backbone: none, append (extra input column,
-  # 0 on query rows, z_train kept) or replace (conditions on it instead of z_train).
-  y_train_input: none
+  # What the backbone conditions on at the context rows: replace (default) = the per-episode
+  # z-scored raw y_train instead of the PIT z_train; none = the PIT z_train; append = both
+  # (y_train as an extra input column, 0 on query rows). The test-point PIT z_test, the copula's
+  # target, is unchanged. A checkpoint saved without this key was trained on z_train (none);
+  # resuming one (training.resume_ckpt, e.g. experiment=finetune_era5) keeps its own setting.
+  y_train_input: replace
 
 # Multi-process parallel dataset generation only (src/copula_inter/generate_pit_dataset.py,
 # launched via scripts/generate_dataset.sh's GEN_WORKERS) -- ignored by

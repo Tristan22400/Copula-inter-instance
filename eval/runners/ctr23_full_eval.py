@@ -306,10 +306,12 @@ def _backend_with_context(
 
 
 def _copula_rows(
-    cop: CopulaTabICL, x_tr: torch.Tensor, z_tr: torch.Tensor, x_te: torch.Tensor, batch: int
+    cop: CopulaTabICL, x_tr: torch.Tensor, z_tr: torch.Tensor, x_te: torch.Tensor, batch: int, y_tr: torch.Tensor
 ) -> GaussianCopulaMixture:
     """Component factors over all query rows, assembled in bounded forward batches."""
-    return predict_copula_chunks(cop, {"x_train": x_tr[None], "z_train": z_tr[None], "x_test": x_te[None]}, batch)
+    return predict_copula_chunks(
+        cop, {"x_train": x_tr[None], "z_train": z_tr[None], "x_test": x_te[None], "y_train": y_tr[None]}, batch
+    )
 
 
 def _partition_scores(
@@ -464,7 +466,7 @@ def _score_fold(
     t0 = time.time()
     z = z.to(dev)
     with torch.no_grad():
-        prediction = _copula_rows(cop, x_tr, m["z_train"].float(), x_te, spec.query_batch)
+        prediction = _copula_rows(cop, x_tr, m["z_train"].float(), x_te, spec.query_batch, y_tr)
     row["seconds_copula"] = time.time() - t0
     row["copula_whole"] = (
         -float(copula_log_density(prediction, z[None], torch.ones_like(z[None], dtype=torch.bool))) / N
