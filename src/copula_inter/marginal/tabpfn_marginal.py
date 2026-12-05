@@ -154,9 +154,13 @@ class TabPFNMarginal:
         # learned state and is refit on every call below).
         self.fit(X_context[0], y_z[0])
         member = reg.executor_.ensemble_members[0]
-        # DifferentiableZNormStep (RemoveConstantFeaturesStep is a no-op here).
-        mean = X_context.mean(dim=1, keepdim=True)
-        std = X_context.std(dim=1, keepdim=True)
+        # DifferentiableZNormStep (RemoveConstantFeaturesStep is a no-op here), its
+        # statistics taken on each member's own (n, C) table as the library does.
+        # A batched (B, n, C) reduction sums in a batch-shape-dependent order, and
+        # beyond ~128 rows lands 1 ulp away for some members; the fingerprint step
+        # hashes the normalized row, so 1 ulp re-draws a member's fingerprint and
+        # moved its log-density by up to 0.25 nats with the batch it ran in.
+        mean, std = _member_feature_stats(X_context)
         x_full = torch.cat([(X_context - mean) / std, (X_query - mean) / std], dim=1).transpose(0, 1)
         _batch_fingerprint_step(member.gpu_preprocessor)
         out = member.gpu_preprocessor(x_full, feature_schema=member.feature_schema, num_train_rows=n)
@@ -201,6 +205,18 @@ class TabPFNMarginal:
         y_z = (y_query.to(logits.device, torch.float32) - mean[:, None]) / std[:, None]
         u, log_pdf_z = bar_pit(self.regressor.znorm_space_bardist_, logits, y_z)
         return u, log_pdf_z - std.log()[:, None]
+
+
+def _member_feature_stats(X_context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Column mean and unbiased std (B, 1, C) of a (B, n, C) batch, each from that member's (n, C) table alone.
+
+    Bit-identical to DifferentiableZNormStep on the member alone, whatever the
+    batch: the reductions run on (n, C) tensors, never on the batch.
+    """
+    tables = [x.contiguous() for x in X_context]
+    means = [x.mean(dim=0, keepdim=True) for x in tables]
+    stds = [x.std(dim=0, keepdim=True) for x in tables]
+    return torch.stack(means), torch.stack(stds)
 
 
 def fingerprints(x: torch.Tensor, num_train_rows: int, n_cells: int) -> torch.Tensor:

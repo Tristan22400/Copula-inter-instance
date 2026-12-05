@@ -106,7 +106,7 @@ class TabPFNRiskSurrogate:
             y_z = ((y - y.mean()) / y.std().clamp_min(1e-8)).cpu().numpy()
             pit = run_context_pit_batched(self.pit, x_t[None], y_z[None], k_folds=self.k_folds, seed=seed)
             z_train = torch.as_tensor(pit[0], device=train.device)
-            prediction = _copula_rows(self.copula, train, z_train, query, self.query_batch)
+            prediction = _copula_rows(self.copula, train, z_train, query, self.query_batch, y)
             if prediction.U.shape[1] == 1:
                 latent = gaussian_paths(base, prediction.U[0, 0], prediction.D[0, 0], seed)
             else:

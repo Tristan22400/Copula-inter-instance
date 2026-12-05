@@ -222,6 +222,7 @@ def _log_train_step(
     mixture_metrics: dict[str, float] = {}
     with torch.no_grad():
         w_norm_mean = float(out["W"].float().norm(dim=-1).mean().item())
+        m_rms = float(out["m"].float().pow(2).mean().sqrt().item()) if "m" in out else 0.0
         Sigma_dense = Sigma.dense()
         sig_stats = _sigma_stats(Sigma_dense, test_mask)
         # Count batches where _safe_cholesky replaced a non-finite slice.
@@ -256,6 +257,7 @@ def _log_train_step(
             "train/amp_scale": amp_scale,
             "train/loss_ema": loss_ema,
             "train/W_norm_mean": w_norm_mean,
+            "train/mean_rms": m_rms,
             "train/sigma_offdiag_mean": sig_stats["offdiag_mean"],
             "train/sigma_nonfinite_count": sigma_nonfinite,
             "perf/step_ms": perf["wall_step_ms"],

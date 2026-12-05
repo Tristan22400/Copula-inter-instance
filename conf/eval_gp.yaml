@@ -1,0 +1,7 @@
+# The plain GP prior generated live, for eval_checkpoint config=conf/eval_gp.yaml: conf/config.yaml
+# with experiment=gp instead of its default scm_residual preset (eval_checkpoint composes `config`
+# without command-line overrides).
+defaults:
+  - config
+  - override /experiment: gp
+  - _self_

@@ -73,8 +73,8 @@ def jsonable(obj: Any) -> Any:
     return float(obj)
 
 
-def load_results_cache(path: str, fingerprint: dict) -> dict[str, dict]:
-    """Return only scored episodes with a matching result fingerprint."""
+def load_results_cache(path: str, fingerprint: dict, ignore_keys: tuple[str, ...] = ()) -> dict[str, dict]:
+    """Return only scored episodes with a matching result fingerprint (top-level ignore_keys left out of the match)."""
     if not path or not os.path.exists(path):
         return {}
     try:
@@ -83,7 +83,11 @@ def load_results_cache(path: str, fingerprint: dict) -> dict[str, dict]:
     except (OSError, ValueError) as exc:
         print(f"  [results_cache] failed to read {path}: {exc} — starting fresh")
         return {}
-    if blob.get("fingerprint") != fingerprint:
+    stored = blob.get("fingerprint")
+    if isinstance(stored, dict) and ignore_keys:
+        stored = {k: v for k, v in stored.items() if k not in ignore_keys}
+        fingerprint = {k: v for k, v in fingerprint.items() if k not in ignore_keys}
+    if stored != fingerprint:
         print(f"  [results_cache] {path} was produced under different settings — ignoring it")
         return {}
     entries = blob.get("episodes", {})

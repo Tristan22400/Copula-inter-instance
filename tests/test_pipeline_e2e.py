@@ -99,7 +99,7 @@ def test_generate_train_eval_pipeline(tmp_path: Path) -> None:
         [
             "eval.runners.eval_checkpoint",
             f"ckpt={ckpts[-1]}",
-            f"config={REPO / 'conf' / 'config.yaml'}",
+            f"config={REPO / 'conf' / 'eval_gp.yaml'}",
             "n_episodes=2",
             "device=cpu",
             "marginal.z_train_source=oracle",

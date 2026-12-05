@@ -386,3 +386,27 @@ def test_tabpfn_bar_icdf_gradient_is_finite_on_bin_edges() -> None:
     q.sum().backward()
     assert torch.isfinite(q).all()
     assert logits.grad is not None and torch.isfinite(logits.grad).all()
+
+
+def test_tabpfn_member_log_pdf_does_not_depend_on_its_batch() -> None:
+    """A member's PIT is the same alone and among other episodes, past the ~128 rows where a batched
+    feature z-norm used to land 1 ulp off and re-draw the hashed fingerprint feature (0.25 nats)."""
+    _require("tabpfn35_fast", "tabpfn")
+    from copula_inter.marginal.backends import make_regressor
+    from copula_inter.marginal.finetune_adapters import backend_pit
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    marginal: Any = make_regressor("tabpfn35_fast", device=device)
+    rng = np.random.default_rng(0)
+    n, d, B = 300, 6, 8
+    xc = [rng.random((n, d)).astype(np.float32) for _ in range(B)]
+    yc = [rng.standard_normal(n).astype(np.float32) for _ in range(B)]
+    xq = [rng.random((2, d)).astype(np.float32) for _ in range(B)]
+    yq = [rng.standard_normal(2).astype(np.float32) for _ in range(B)]
+    with torch.no_grad():
+        _, batched = backend_pit("tabpfn35_fast", marginal, xc, yc, xq, yq)
+        for b in (0, B - 1):
+            _, alone = backend_pit(
+                "tabpfn35_fast", marginal, xc[b : b + 1], yc[b : b + 1], xq[b : b + 1], yq[b : b + 1]
+            )
+            torch.testing.assert_close(batched[b].cpu(), alone[0].cpu(), atol=1e-4, rtol=0)

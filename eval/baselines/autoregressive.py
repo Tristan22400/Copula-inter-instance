@@ -13,12 +13,23 @@ conditioning="teacher_forcing" (default) appends the true y, giving an exact
 joint log-density; "sample" appends a draw (ancestral sampling), which is not
 a density of y_test. The total depends on the visit order (default: a seeded
 random permutation per episode).
+
+Cost. Context rows attend to each other in both TabICL and TabPFN, and their
+preprocessing (feature and target z-norm, TabPFN's fingerprint salt) is taken
+over the context, so revealing one point changes every context row's keys and
+values: no KV cache carries over from one step to the next exactly. Under
+teacher forcing, though, every step's context is known in advance, so the steps
+are independent forwards. backend_teacher_forced_log_pdf therefore runs every
+(episode, step) pair that has the same context size in one batched forward,
+across episodes and steps, instead of N sequential forwards per episode.
 """
 
 from __future__ import annotations
 
+import time
 import zlib
-from typing import TYPE_CHECKING, Any, Optional
+from collections import defaultdict
+from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import numpy as np
 import torch
@@ -32,10 +43,20 @@ if TYPE_CHECKING:
 __all__ = [
     "autoregressive_log_pdf",
     "backend_autoregressive_log_pdf",
+    "backend_teacher_forced_log_pdf",
     "ar_parts_from_log_pdf",
+    "AR_MAX_CELLS",
     "AR_ORDERS",
     "AR_CONDITIONINGS",
 ]
+
+# Members per batched chain forward are capped so that members * context rows * features stays
+# below this. TabPFN-3.5 on an RTX A6000 (float32, d_x=6): throughput stops growing past about
+# 16 members of 576 rows (~5.5e4 cells), and 128 members of 576 rows (4.4e5 cells) peak at 5.4 GiB.
+AR_MAX_CELLS = 1 << 17
+
+# One chain episode: x_train (P, d_x), y_train (P,), x_test (N, d_x), y_test (N,).
+ChainEpisode = tuple[Any, Any, Any, Any]
 
 
 def _orderings(
@@ -167,6 +188,107 @@ def autoregressive_log_pdf(
     }
 
 
+def _as_numpy(a: Any, dtype: type) -> np.ndarray:
+    if torch.is_tensor(a):
+        a = a.detach().cpu().numpy()
+    return np.asarray(a, dtype=dtype)
+
+
+@torch.no_grad()
+def backend_teacher_forced_log_pdf(
+    name: str,
+    regressor: Any,
+    episodes: Sequence[ChainEpisode],
+    *,
+    order: str = "random",
+    max_context: Optional[int] = None,
+    seed: int = 0,
+    episode_indices: Optional[Sequence[int]] = None,
+    max_cells: int = AR_MAX_CELLS,
+    progress_every_s: float = 0.0,
+) -> list[dict[str, torch.Tensor]]:
+    """The teacher-forced chain of a generic backend for many episodes, steps batched by context size.
+
+    Step i of episode e scores y_test[s_e(i)] given context = the P_e context rows plus the
+    revealed points s_e(lo..i-1) (lo > 0 only under max_context). With teacher forcing these
+    contexts are fixed in advance, so every (e, i) is an independent backend_pit call with one
+    query row; the calls whose contexts have the same size and feature count run as members of
+    one forward (at most max_cells = members * rows * features each). The values are those of the
+    one-step-at-a-time chain: only the batch an episode-step shares its forward with changes.
+
+    Episodes may differ in P, N and d_x. Target scaling, visit orders (seeded by
+    episode_indices, default 0..E-1) and units are those of backend_autoregressive_log_pdf.
+
+    Returns:
+        One dict per episode: log_pdf (N,) float64 raw nats in the episode's own test order, and
+        order (N,) the visit order.
+    """
+    from copula_inter.marginal.finetune_adapters import backend_pit
+
+    if order not in AR_ORDERS:
+        raise ValueError(f"order must be one of {AR_ORDERS}, got {order!r}")
+    if max_context is not None and int(max_context) < 1:
+        raise ValueError(f"max_context must be positive, got {max_context}")
+    idxs = list(episode_indices) if episode_indices is not None else list(range(len(episodes)))
+    if len(idxs) != len(episodes):
+        raise ValueError("episode_indices must name one global index per episode")
+
+    # Per episode, in visit order: the context rows, the scaled targets and the log(std) shift.
+    x_ctx, y_ctx, x_rev, y_rev, log_std, visits = [], [], [], [], [], []
+    for (x_tr, y_tr, x_te, y_te), idx in zip(episodes, idxs):
+        y_tr64 = _as_numpy(y_tr, np.float64)
+        y_te64 = _as_numpy(y_te, np.float64)
+        mean = y_tr64.mean()
+        std = max(float(y_tr64.std(ddof=1)), 1e-8)  # torch.std's unbiased estimate, as the stepwise chain
+        visit = _orderings(1, y_te64.shape[0], order, seed, [int(idx)])[0].numpy()
+        x_ctx.append(_as_numpy(x_tr, np.float32))
+        y_ctx.append(((y_tr64 - mean) / std).astype(np.float32))
+        x_rev.append(_as_numpy(x_te, np.float32)[visit])
+        y_rev.append(((y_te64 - mean) / std)[visit])
+        log_std.append(float(np.log(std)))
+        visits.append(visit)
+
+    # (context size, d_x) -> [(episode, step, first kept revealed point)].
+    groups: dict[tuple[int, int], list[tuple[int, int, int]]] = defaultdict(list)
+    for e, (x_c, x_r) in enumerate(zip(x_ctx, x_rev)):
+        P, d_x = x_c.shape
+        for i in range(x_r.shape[0]):
+            lo = 0 if max_context is None else max(0, P + i - int(max_context))
+            groups[(P + i - lo, d_x)].append((e, i, lo))
+
+    log_pdf_s = [np.empty(v.shape[0]) for v in visits]
+    n_jobs = sum(len(v) for v in groups.values())
+    done, t0, last = 0, time.time(), time.time()
+    for (n_ctx, d_x), jobs in sorted(groups.items()):
+        members = max(1, int(max_cells) // ((n_ctx + 1) * max(d_x, 1)))
+        for start in range(0, len(jobs), members):
+            chunk = jobs[start : start + members]
+            xc = [np.concatenate([x_ctx[e], x_rev[e][lo:i]]) for e, i, lo in chunk]
+            yc = [np.concatenate([y_ctx[e], y_rev[e][lo:i].astype(np.float32)]) for e, i, lo in chunk]
+            xq = [x_rev[e][i : i + 1] for e, i, _ in chunk]
+            yq = [np.array([y_rev[e][i]], dtype=np.float32) for e, i, _ in chunk]
+            _, lp = backend_pit(name, regressor, xc, yc, xq, yq)
+            lp_np = lp[:, 0].double().cpu().numpy()
+            for (e, i, _), v in zip(chunk, lp_np):
+                log_pdf_s[e][i] = v
+            done += len(chunk)
+            if progress_every_s and time.time() - last >= progress_every_s:
+                last = time.time()
+                rate = done / (last - t0)
+                print(
+                    f"    [ar] {done}/{n_jobs} episode-steps, {rate:.0f}/s, "
+                    f"ETA {(n_jobs - done) / max(rate, 1e-9) / 60:.1f} min",
+                    flush=True,
+                )
+
+    out = []
+    for e, visit in enumerate(visits):
+        own = np.empty_like(log_pdf_s[e])
+        own[visit] = log_pdf_s[e] - log_std[e]
+        out.append({"log_pdf": torch.from_numpy(own), "order": torch.from_numpy(visit).long()})
+    return out
+
+
 @torch.no_grad()
 def backend_autoregressive_log_pdf(
     name: str,
@@ -178,15 +300,18 @@ def backend_autoregressive_log_pdf(
     *,
     order: str = "random",
     conditioning: str = "teacher_forcing",
+    max_context: Optional[int] = None,
     seed: int = 0,
     episode_indices: Optional[list[int]] = None,
 ) -> dict:
     """autoregressive_log_pdf for a generic backend (tabpfn35_fast, kumo_small) through backend_pit.
 
-    The same chain, orders, target scaling and outputs as the TabICL version. These backends score
-    each query row against the context only, so each step queries just the point it reveals; the
-    first step therefore equals the one-shot PIT's log_pdf_test. Sampling ("sample") draws the
-    revealed value by inverting the backend's quantile function at a uniform draw.
+    The same chain, orders, target scaling, max_context and outputs as the TabICL version. These
+    backends score each query row against the context only, so each step queries just the point it
+    reveals; the first step therefore equals the one-shot PIT's log_pdf_test. Teacher forcing runs
+    through backend_teacher_forced_log_pdf (steps batched by context size). Sampling ("sample")
+    draws the revealed value by inverting the backend's quantile function at a uniform draw, one
+    step at a time.
     """
     from copula_inter.marginal.finetune_adapters import _native_levels, backend_pit, backend_quantiles
 
@@ -194,6 +319,22 @@ def backend_autoregressive_log_pdf(
         raise ValueError(f"conditioning must be one of {AR_CONDITIONINGS}, got {conditioning!r}")
     B, P, d_x = x_train.shape
     N = x_test.shape[1]
+    if conditioning == "teacher_forcing":
+        outs = backend_teacher_forced_log_pdf(
+            name,
+            regressor,
+            [(x_train[b], y_train[b], x_test[b], y_test[b]) for b in range(B)],
+            order=order,
+            max_context=max_context,
+            seed=seed,
+            episode_indices=episode_indices,
+        )
+        visit_tf = torch.stack([o["order"] for o in outs])
+        return {
+            "log_pdf": torch.stack([o["log_pdf"] for o in outs]),
+            "order": visit_tf,
+            "appended": y_test.detach().double().cpu().gather(1, visit_tf),
+        }
     mean = y_train.double().mean(dim=-1, keepdim=True).cpu()
     std = y_train.double().std(dim=-1, keepdim=True).clamp(min=1e-8).cpu()
     y_train_s = ((y_train.double().cpu() - mean) / std).numpy()
@@ -212,8 +353,9 @@ def backend_autoregressive_log_pdf(
         tgt = visit[:, i].numpy()
         xq = [xq_all[b, tgt[b]][None] for b in range(B)]
         yq_true = y_test_s[rows, tgt]
-        xc = [ctx_x[b, : P + i] for b in range(B)]
-        yc = [ctx_y[b, : P + i] for b in range(B)]
+        lo = 0 if max_context is None else max(0, (P + i) - int(max_context))
+        xc = [np.concatenate([ctx_x[b, :P], ctx_x[b, P + lo : P + i]]) for b in range(B)]
+        yc = [np.concatenate([ctx_y[b, :P], ctx_y[b, P + lo : P + i]]) for b in range(B)]
         _, lp = backend_pit(name, regressor, xc, yc, xq, [np.array([v], dtype=np.float32) for v in yq_true])
         log_pdf_s[torch.as_tensor(rows), torch.as_tensor(tgt)] = lp[:, 0].double().cpu()
         if conditioning == "teacher_forcing":

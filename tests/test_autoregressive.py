@@ -229,3 +229,105 @@ def test_sample_conditioning_runs_batched_with_tabicl_quantile_semantics() -> No
     )
     assert out["appended"].shape == y_te.shape
     assert torch.isfinite(out["log_pdf"]).all()
+
+
+def _context_dependent_pit(calls: list[list[int]]) -> Any:  # noqa: ANN401 -- backend_pit's signature
+    """A fake backend_pit whose predictive depends on every context row (x and y), like TabPFN's."""
+    import numpy as np
+
+    def pit(name: str, reg: Any, xc: list, yc: list, xq: list, yq: list) -> tuple[torch.Tensor, torch.Tensor]:
+        calls.append([len(y) for y in yc])
+        mu = [float(np.mean(y) + 0.3 * np.mean(x) * float(np.mean(q))) for x, y, q in zip(xc, yc, xq)]
+        sd = [float(np.std(y) + 0.5) for y in yc]
+        dist = torch.distributions.Normal(torch.tensor(mu)[:, None].double(), torch.tensor(sd)[:, None].double())
+        y = torch.tensor(np.stack(yq), dtype=torch.float64)
+        return dist.cdf(y), dist.log_prob(y)
+
+    return pit
+
+
+def _stepwise_reference(ep: tuple, visit: torch.Tensor, max_context: int | None, pit: Any) -> torch.Tensor:  # noqa: ANN401
+    """The chain one step at a time with one episode per call: the definition the batched pass must reproduce."""
+    x_tr, y_tr, x_te, y_te = (t.double() for t in ep)
+    mean, std = y_tr.mean(), y_tr.std()
+    ys_tr, ys_te = (y_tr - mean) / std, (y_te - mean) / std
+    P, N = x_tr.shape[0], x_te.shape[0]
+    out = torch.empty(N, dtype=torch.float64)
+    for i in range(N):
+        lo = 0 if max_context is None else max(0, P + i - max_context)
+        seen = visit[lo:i]
+        xc = torch.cat([x_tr, x_te[seen]]).float().numpy()
+        yc = torch.cat([ys_tr, ys_te[seen]]).float().numpy()
+        j = int(visit[i])
+        _, lp = pit("x", None, [xc], [yc], [x_te[j : j + 1].float().numpy()], [ys_te[j : j + 1].float().numpy()])
+        out[j] = lp[0, 0] - std.log()
+    return out
+
+
+@pytest.mark.parametrize("max_context", [None, 7])
+@pytest.mark.parametrize("max_cells", [1, 10**6])
+def test_batched_backend_chain_equals_the_stepwise_chain(
+    monkeypatch: pytest.MonkeyPatch, max_context: int | None, max_cells: int
+) -> None:
+    """Episodes of different P, N and d_x; members batched by context size give the stepwise values."""
+    import copula_inter.marginal.finetune_adapters as fa
+    from eval.baselines.autoregressive import backend_teacher_forced_log_pdf
+
+    calls: list[list[int]] = []
+    monkeypatch.setattr(fa, "backend_pit", _context_dependent_pit(calls))
+    shapes = [(4, 5, 2), (6, 3, 2), (5, 6, 3), (4, 5, 2)]
+    eps: list[tuple[Any, Any, Any, Any]] = []
+    for k, (P, N, d) in enumerate(shapes):
+        x_tr, y_tr, x_te, y_te = _episodes(B=1, P=P, N=N, d_x=d, seed=10 + k)
+        eps.append((x_tr[0], y_tr[0], x_te[0], y_te[0]))
+    idxs = [3, 8, 11, 40]
+    outs = backend_teacher_forced_log_pdf(
+        "tabpfn35_fast",
+        None,
+        eps,
+        order="random",
+        max_context=max_context,
+        seed=2,
+        episode_indices=idxs,
+        max_cells=max_cells,
+    )
+    ref_calls: list[list[int]] = []
+    ref_pit = _context_dependent_pit(ref_calls)
+    for ep, idx, o in zip(eps, idxs, outs):
+        assert torch.equal(o["order"], _orderings(1, ep[3].shape[0], "random", 2, [idx])[0])
+        want = _stepwise_reference(ep, o["order"], max_context, ref_pit)
+        assert torch.allclose(o["log_pdf"], want, rtol=0, atol=1e-6)
+    # Every call batches members of one context size; with room, one call per (size, d_x).
+    assert all(len(set(c)) == 1 for c in calls)
+    n_steps = sum(s[1] for s in shapes)
+    assert sum(len(c) for c in calls) == n_steps
+    if max_cells == 10**6:
+        assert len(calls) < n_steps
+
+
+def test_backend_chain_tensor_api_uses_the_batched_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    """backend_autoregressive_log_pdf (teacher forcing) returns the batched pass's values and the true appended y."""
+    import copula_inter.marginal.finetune_adapters as fa
+    from eval.baselines.autoregressive import backend_autoregressive_log_pdf
+
+    monkeypatch.setattr(fa, "backend_pit", _context_dependent_pit([]))
+    x_tr, y_tr, x_te, y_te = _episodes(B=3, P=5, N=4, seed=21)
+    out = backend_autoregressive_log_pdf("tabpfn35_fast", None, x_tr, y_tr, x_te, y_te, seed=4, max_context=6)
+    ref_pit = _context_dependent_pit([])
+    for b in range(3):
+        want = _stepwise_reference((x_tr[b], y_tr[b], x_te[b], y_te[b]), out["order"][b], 6, ref_pit)
+        assert torch.allclose(out["log_pdf"][b], want, rtol=0, atol=1e-6)
+    assert torch.allclose(out["appended"], y_te.double().gather(1, out["order"]))
+
+
+@pytest.mark.parametrize("backend", ["tabpfn35_fast", "kumo_small"])
+def test_eval_spec_accepts_the_chain_for_generic_backends(backend: str) -> None:
+    from eval.runners.eval_args import EvalSpec, validate_eval_spec
+
+    spec = EvalSpec()
+    spec.marginal.z_train_source = backend
+    spec.autoregressive.enabled = True
+    validate_eval_spec(spec)
+    spec.marginal.z_train_source = "oracle"
+    with pytest.raises(ValueError, match="needs a learned marginal"):
+        validate_eval_spec(spec)

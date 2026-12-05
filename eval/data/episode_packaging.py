@@ -9,6 +9,7 @@ loop this replaced.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
@@ -53,19 +54,12 @@ class PitSettings:
 
 
 def check_pit_settings(settings: PitSettings, source: str) -> None:
-    """Raise when the settings cannot PIT real data (no marginal) or run the chain (non-TabICL backend)."""
+    """Raise when the settings cannot PIT real data (no marginal)."""
     if settings.tabicl_model is None and settings.marginal_backend is None:
         raise ValueError(
             f"{source} episodes need a real marginal to PIT with: pass tabicl_model "
             "(marginal.z_train_source=tabicl) or a marginal_backend + marginal_regressor. "
             "There is no analytic/oracle PIT on real data."
-        )
-    if settings.autoregressive and settings.marginal_backend is not None:
-        # The chain needs TabICL; other backends have no incremental entry point.
-        raise NotImplementedError(
-            f"autoregressive.enabled is implemented for the TabICL marginal only, not "
-            f"for backend {settings.marginal_backend!r}. Re-run with autoregressive.enabled=false, "
-            f"or with the default marginal.z_train_source=tabicl."
         )
 
 
@@ -97,6 +91,9 @@ def package_pit_episodes(
     dev = torch.device(s.device)
     group = max(1, int(group))
     episodes: list[dict] = []
+    # A generic backend's teacher-forced chain runs once over every episode, steps batched by
+    # context size across episodes (backend_teacher_forced_log_pdf); TabICL's runs per chunk below.
+    backend_ar = _backend_chain(raw, s, seed, tag, verbose) if s.autoregressive and s.marginal_backend else {}
     for chunk_i, start in enumerate(range(0, len(raw), group)):
         chunk = raw[start : start + group]
         # _pit_group also handles B=1.
@@ -119,9 +116,11 @@ def package_pit_episodes(
         # Autoregressive chain on the same group and marginal, raw y.
         ar_log_pdf: list[Optional[torch.Tensor]] = [None] * len(chunk)
         n_ar = len(chunk) if s.ar_n_episodes is None else max(0, min(len(chunk), int(s.ar_n_episodes) - start))
-        if s.autoregressive and out is not None and n_ar > 0:
+        if s.marginal_backend is not None:
+            ar_log_pdf = [backend_ar.get(r.ep_i) for r in chunk]
+        elif s.autoregressive and out is not None and n_ar > 0:
             sub = chunk[:n_ar]
-            assert s.tabicl_model is not None  # check_pit_settings rejects every other backend
+            assert s.tabicl_model is not None  # generic backends took the branch above
             ar_out = autoregressive_log_pdf(
                 s.tabicl_model,
                 torch.stack([r.x_norm_train for r in sub]).to(dev),
@@ -193,3 +192,49 @@ def package_pit_episodes(
             f"{episodes[0]['x_norm_train'].shape[-1]}"
         )
     return episodes
+
+
+def _backend_chain(
+    raw: list[RawEpisode], s: PitSettings, seed: int, tag: str, verbose: bool
+) -> dict[int, torch.Tensor]:
+    """{ep_i: ar_log_pdf (N,)} of a generic backend's chain for the first ar_n_episodes episodes (raw y)."""
+    from eval.baselines.autoregressive import backend_autoregressive_log_pdf, backend_teacher_forced_log_pdf
+
+    assert s.marginal_backend is not None
+    n_ar = len(raw) if s.ar_n_episodes is None else max(0, min(len(raw), int(s.ar_n_episodes)))
+    # The PIT needs two context points; the chain is not run where the PIT is not.
+    sub = [r for r in raw[:n_ar] if r.x_norm_train.shape[0] >= 2]
+    if not sub:
+        return {}
+    if s.ar_conditioning != "teacher_forcing":
+        # Sampled chains are sequential: one episode at a time.
+        return {
+            r.ep_i: backend_autoregressive_log_pdf(
+                s.marginal_backend,
+                s.marginal_regressor,
+                r.x_norm_train[None],
+                r.y_train[None],
+                r.x_norm_test[None],
+                r.y_test[None],
+                order=s.ar_order,
+                conditioning=s.ar_conditioning,
+                max_context=s.ar_max_context,
+                seed=seed,
+                episode_indices=[r.ep_i],
+            )["log_pdf"][0]
+            for r in sub
+        }
+    t0 = time.time()
+    outs = backend_teacher_forced_log_pdf(
+        s.marginal_backend,
+        s.marginal_regressor,
+        [(r.x_norm_train, r.y_train, r.x_norm_test, r.y_test) for r in sub],
+        order=s.ar_order,
+        max_context=s.ar_max_context,
+        seed=seed,
+        episode_indices=[r.ep_i for r in sub],
+        progress_every_s=60.0 if verbose else 0.0,
+    )
+    if verbose:
+        print(f"  [{tag}] {s.marginal_backend} chain on {len(sub)} episodes: {time.time() - t0:.0f} s", flush=True)
+    return {r.ep_i: o["log_pdf"] for r, o in zip(sub, outs)}

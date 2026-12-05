@@ -6,6 +6,7 @@ import numpy as np
 import torch
 
 from copula_inter.data.gp_kernels import _parse_composite
+from eval.baselines.extra import extra_row_label, is_extra_key
 from eval.results import (
     NAN_PARTS as _NAN_PARTS,
 )
@@ -32,6 +33,8 @@ _METHOD_ORDER = [
     ("gp_laplace", "GP-MLE (Laplace-evidence-selected, context only)"),
     ("gp_zeromean_rbf", "Marginal + Zero Mean GP (RBF)"),
     ("gp_zeromean_matern32", "Marginal + Zero Mean GP (Matern32)"),
+    ("gp_withmean_rbf", "Marginal + GP with Mean (RBF)"),
+    ("gp_withmean_matern32", "Marginal + GP with Mean (Matern32)"),
     ("dkl_rbf", "Deep Kernel Learning (RBF)"),
     ("dkl_matern32", "Deep Kernel Learning (Matern32)"),
     ("dkl_rq", "Deep Kernel Learning (RQ)"),
@@ -100,6 +103,26 @@ def _kernel_composition_label(ep: dict) -> str:
     return label
 
 
+def _extra_rows_z(all_nlls: list[dict[str, float]]) -> list[tuple[str, str]]:
+    """(key, label) of the optional rows (eval/baselines/extra.py) with a finite z-space NLL in some episode."""
+    keys: dict[str, None] = {}
+    for row in all_nlls:
+        for k, v in row.items():
+            if is_extra_key(k) and np.isfinite(v):
+                keys[k] = None
+    return [(k, extra_row_label(k)) for k in keys]
+
+
+def _extra_rows_total(all_total_nlls: list[dict[str, dict[str, float]]]) -> list[tuple[str, str]]:
+    """(key, label) of the optional rows present in the TOTAL rows of some episode."""
+    keys: dict[str, None] = {}
+    for row in all_total_nlls:
+        for k in row:
+            if is_extra_key(k):
+                keys[k] = None
+    return [(k, extra_row_label(k)) for k in keys]
+
+
 def _print_table(
     all_nlls: list[dict[str, float]],
     z_train_source: str = "tabicl",
@@ -107,10 +130,11 @@ def _print_table(
     attempted: int | None = None,
     real_label: str | None = None,
 ) -> None:
-    summaries = {k: score_summary(all_nlls, k) for k, _ in _METHOD_ORDER}
+    order = _METHOD_ORDER + _extra_rows_z(all_nlls)
+    summaries = {k: score_summary(all_nlls, k) for k, _ in order}
     attempted = len(all_nlls) if attempted is None else attempted
 
-    col = max(22, max(len(label) for _, label in _METHOD_ORDER) + 2)
+    col = max(22, max(len(label) for _, label in order) + 2)
     total = col + 3 * 12
     print(f"\n{'─' * total}")
     print(f"Inter-instance copula NLL (z-space) — lower is better  [N={len(all_nlls)} episodes]")
@@ -136,7 +160,7 @@ def _print_table(
     print(f"{'─' * total}")
     print(f"{'Method':<{col}}{'Mean NLL':>12}{'Std NLL':>12}{'Valid/All':>12}")
     print(f"{'─' * col}{'─' * 12}{'─' * 12}{'─' * 12}")
-    for key, label in _METHOD_ORDER:
+    for key, label in order:
         m, s, n_valid = summaries[key]
         marker = ""
         if key == "best_baseline":
@@ -185,7 +209,7 @@ _GP_SELECTION_ROWS = [
 
 
 # Ordinary GP baselines, for the post-hoc best-GP competitor.
-_GP_TOTAL_KEYS = tuple(k for k, _ in _RANK_KEYS if k.startswith("gp_mle_") or k.startswith("gp_zeromean_"))
+_GP_TOTAL_KEYS = tuple(k for k, _ in _RANK_KEYS if k.startswith(("gp_mle_", "gp_zeromean_", "gp_withmean_")))
 
 
 # Total-NLL rank: adds the context-only GP selections (not the copies of a ranked row),
@@ -337,21 +361,20 @@ def _print_total_nll_table(
     z_train_source="oracle". Oracle rows are divided by N here only.
     """
     attempted = len(all_total_nlls) if attempted is None else attempted
+    order = _TOTAL_NLL_ORDER + _extra_rows_total(all_total_nlls)
 
     def _col(part: str) -> dict[str, float]:
         return {
             k: numeric_summary([m.get(k, _NAN_PARTS).get(part, float("nan")) for m in all_total_nlls])[0]
-            for k, _ in _TOTAL_NLL_ORDER
+            for k, _ in order
         }
 
-    total_rows = [
-        {k: m.get(k, _NAN_PARTS).get("total", float("nan")) for k, _ in _TOTAL_NLL_ORDER} for m in all_total_nlls
-    ]
-    total_summaries = {k: score_summary(total_rows, k) for k, _ in _TOTAL_NLL_ORDER}
+    total_rows = [{k: m.get(k, _NAN_PARTS).get("total", float("nan")) for k, _ in order} for m in all_total_nlls]
+    total_summaries = {k: score_summary(total_rows, k) for k, _ in order}
     means_marginal = _col("marginal")
     means_copula = _col("copula")
 
-    col = max(22, max(len(label) for _, label in _TOTAL_NLL_ORDER) + 2)
+    col = max(22, max(len(label) for _, label in order) + 2)
     total = col + 5 * 12
     print(f"\n{'─' * total}")
     print(
@@ -385,7 +408,7 @@ def _print_total_nll_table(
     print(f"{'─' * total}")
     print(f"{'Method':<{col}}{'Mean Total':>12}{'Std Total':>12}{'Mean Marg.':>12}{'Mean Cop.':>12}{'Valid/All':>12}")
     print(f"{'─' * col}{'─' * 12}{'─' * 12}{'─' * 12}{'─' * 12}{'─' * 12}")
-    for key, label in _TOTAL_NLL_ORDER:
+    for key, label in order:
         m, s, n_valid = total_summaries[key]
         mm, mc = means_marginal.get(key, float("nan")), means_copula.get(key, float("nan"))
         marker = "  ← our model" if key == "icl" else ""

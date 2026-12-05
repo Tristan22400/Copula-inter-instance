@@ -519,29 +519,34 @@ def y_space_nll(
     z_test: torch.Tensor,
     log_pdf_test: torch.Tensor,
     test_mask: torch.Tensor,
+    mean: torch.Tensor | None = None,
 ) -> dict:
     """Negative log-likelihood of Y by Sklar's theorem: copula NLL + marginal NLL.
 
-        copula = 0.5 log|Sigma| + 0.5 z^T (Sigma^{-1} - I) z
+        copula = 0.5 log|Sigma| + 0.5 [(z - m)^T Sigma^{-1} (z - m) - z^T z]
         marginal = -sum_i log p(y_i | x_i, context)
 
+    m is the predicted z-space mean (z ~ N(m, Sigma)); None means m = 0.
+
     Args:
-        Sigma: (B, N_max, N_max) dense correlation, or a LowRankCorrelationFactor
-            (computed by _y_space_nll_lowrank; same result).
+        Sigma: (B, N_max, N_max) dense correlation, a LowRankCorrelationFactor
+            (computed by _y_space_nll_lowrank; same result), or a GaussianCopulaMixture
+            (mean only with one component).
         z_test: (B, N_max), 0 on padding.
         log_pdf_test: (B, N_max) marginal log-densities at y_test.
         test_mask: (B, N_max) bool.
+        mean: optional (B, N_max) predicted mean m of z_test.
 
     Returns:
         dict with total, copula and marginal, per-instance means averaged over the batch.
     """
     if isinstance(Sigma, GaussianCopulaMixture):
         if Sigma.U.shape[1] == 1:
-            return _y_space_nll_lowrank(Sigma.component(0), z_test, log_pdf_test, test_mask)
-        copula = -copula_log_density(Sigma, z_test, test_mask).to(Sigma.U.dtype)
+            return _y_space_nll_lowrank(Sigma.component(0), z_test, log_pdf_test, test_mask, mean)
+        copula = -copula_log_density(Sigma, z_test, test_mask, mean).to(Sigma.U.dtype)
         return _reduce_factored_nll(copula, log_pdf_test, test_mask)
     if isinstance(Sigma, LowRankCorrelationFactor):
-        return _y_space_nll_lowrank(Sigma, z_test, log_pdf_test, test_mask)
+        return _y_space_nll_lowrank(Sigma, z_test, log_pdf_test, test_mask, mean)
 
     B, N_max, _ = Sigma.shape
     n_test = test_mask.sum(-1).float()  # (B,)
@@ -556,12 +561,13 @@ def y_space_nll(
 
     log_det = 2.0 * L.diagonal(dim1=-2, dim2=-1).clamp_min(1e-12).log().sum(-1)  # (B,)
 
-    rhs = z_test.unsqueeze(-1)  # (B, N_max, 1)
+    z_c = z_test if mean is None else (z_test - mean) * test_mask  # residual z - m, 0 on padding
+    rhs = z_c.unsqueeze(-1)  # (B, N_max, 1)
     tmp = torch.linalg.solve_triangular(L, rhs, upper=False)
     S_inv_z = torch.linalg.solve_triangular(L.mT, tmp, upper=True).squeeze(-1)  # (B, N_max)
 
     n_safe = n_test.clamp(min=1)
-    copula = 0.5 * (log_det + (z_test * S_inv_z).sum(-1) - (z_test**2).sum(-1)) / n_safe
+    copula = 0.5 * (log_det + (z_c * S_inv_z).sum(-1) - (z_test**2).sum(-1)) / n_safe
     marginal = -log_pdf_test.sum(-1) / n_safe
 
     valid = n_test > 0
@@ -578,22 +584,30 @@ def y_space_nll(
     }
 
 
-def copula_log_density(mixture: GaussianCopulaMixture, z_test: torch.Tensor, test_mask: torch.Tensor) -> torch.Tensor:
+def copula_log_density(
+    mixture: GaussianCopulaMixture,
+    z_test: torch.Tensor,
+    test_mask: torch.Tensor,
+    mean: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Summed copula log-density per episode, marginalized over one component draw.
 
     Without means: log sum_k pi_k N(z; 0, R_k) - sum_i log phi(z_i), z = Phi^{-1}(u).
     With means M_k: log sum_k pi_k N(t; M_k, R_k) - sum_i log g_i(t_i), where
     t_i = F_i^{-1}(u_i) and F_i, g_i are the marginal mixture CDF and density.
     The -log(2 pi)/2 constants cancel between the two terms and are dropped.
+    A predicted mean m (B, N) (K = 1 only): log N(z; m, R) - sum_i log phi(z_i).
     """
     b, k, n, _ = mixture.U.shape
+    if mean is not None and k > 1:
+        raise ValueError("a predicted mean is only supported for a single-component copula")
     factors = LowRankCorrelationFactor(mixture.U.flatten(0, 1), mixture.D.flatten(0, 1))
     log_weights = mixture.logits.double().log_softmax(dim=-1)
     valid = test_mask.bool()
     if mixture.M is None or k == 1:
         z = z_test[:, None].expand(b, k, n).reshape(b * k, n)
         mask = test_mask[:, None].expand(b, k, n).reshape(b * k, n)
-        scores = _factor_log_density(factors, z, mask, initial_jitter=0).reshape(b, k)
+        scores = _factor_log_density(factors, z, mask, initial_jitter=0, mean=mean).reshape(b, k)
         return torch.logsumexp(log_weights + scores, dim=-1)
 
     means = mixture.M.double().masked_fill(~valid[:, None], 0)
@@ -608,17 +622,25 @@ def copula_log_density(mixture: GaussianCopulaMixture, z_test: torch.Tensor, tes
 
 
 def _factor_log_density(
-    factor: LowRankCorrelationFactor, z_test: torch.Tensor, test_mask: torch.Tensor, initial_jitter: float = 1e-6
+    factor: LowRankCorrelationFactor,
+    z_test: torch.Tensor,
+    test_mask: torch.Tensor,
+    initial_jitter: float = 1e-6,
+    mean: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Summed Gaussian copula log-density per episode via Woodbury in float64."""
+    """Summed Gaussian copula log-density per episode via Woodbury in float64.
+
+    With a predicted mean m (z ~ N(m, Sigma)): log N(z; m, Sigma) - sum_i log phi(z_i).
+    """
     mask = test_mask.bool()
     U = factor.U.double().masked_fill(~mask.unsqueeze(-1), 0)
     D = factor.D.double().masked_fill(~mask, 1)
     z = z_test.double().masked_fill(~mask, 0)
+    z_c = z if mean is None else (z_test.double() - mean.double()).masked_fill(~mask, 0)  # z - m
 
     d_isqrt = D.rsqrt()
     U_t = U * d_isqrt.unsqueeze(-1)  # Ũ = D^{-1/2} U
-    z_t = z * d_isqrt  # z̃ = D^{-1/2} z
+    z_t = z_c * d_isqrt  # z̃ = D^{-1/2} (z - m)
 
     r = U.shape[-1]
     eye_r = torch.eye(r, dtype=torch.float64, device=U.device)
@@ -629,7 +651,7 @@ def _factor_log_density(
     w = torch.linalg.solve_triangular(L_M, (U_t.transpose(-1, -2) @ z_t.unsqueeze(-1)), upper=False).squeeze(
         -1
     )  # L^{-1} Ũ^T z̃, (B, r)
-    quad = (z_t * z_t).sum(-1) - (w * w).sum(-1)  # z^T Σ^{-1} z
+    quad = (z_t * z_t).sum(-1) - (w * w).sum(-1)  # (z - m)^T Σ^{-1} (z - m)
 
     return -0.5 * (log_det + quad - (z * z).sum(-1))
 
@@ -652,8 +674,9 @@ def _y_space_nll_lowrank(
     z_test: torch.Tensor,
     log_pdf_test: torch.Tensor,
     test_mask: torch.Tensor,
+    mean: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
-    copula_sum = -_factor_log_density(factor, z_test, test_mask).to(factor.U.dtype)
+    copula_sum = -_factor_log_density(factor, z_test, test_mask, mean=mean).to(factor.U.dtype)
     return _reduce_factored_nll(copula_sum, log_pdf_test, test_mask)
 
 

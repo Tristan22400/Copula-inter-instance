@@ -20,13 +20,14 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from omegaconf import OmegaConf
 
 REPO = Path(__file__).resolve().parents[2]
 C = REPO / "checkpoints/copula_nano"
 M = REPO / "checkpoints/marginal/ablations"
-MARGINALS = {
+MARGINALS: dict[str, dict[str, Any]] = {
     "tabicl-pre": {
         "marginal": "tabicl",
         "tabicl_ckpt": "pretrained",

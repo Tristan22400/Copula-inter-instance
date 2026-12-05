@@ -23,6 +23,7 @@ from eval.baselines.classical import (
     eval_baselines_episode,
     load_baseline_cache,
     save_baseline_cache,
+    save_baseline_entry,
 )
 from eval.baselines.prefit import (
     _pool_decode_tensors,
@@ -345,9 +346,11 @@ def test_gp_analytical_posterior_eig_floor_scale_invariant() -> None:
 def test_gp_analytical_posterior_eig_floor_nugget_bound() -> None:
     """The eigenvalue floor is never below the nugget (small-scale Sigma_post, alpha2=1e-2).
 
-    Sigma_post's least eigenvalue is the nugget in exact arithmetic. Two
-    identical test points and the float32 cached factor that real episodes
-    carry (_L_ff, _alpha) put the measured one just below it.
+    Two identical test points make Sigma_post's least eigenvalue the nugget in
+    exact arithmetic, so the test sits on the floor. Whether rounding lands it
+    just below (repaired) or just above (kept) depends on the float path (the
+    kernels are float64 since the exact-posterior fix), so the test checks the
+    setup reaches the floor and the post-repair bound, not whether repair fired.
     """
     task = _near_duplicate_rbf_task(alpha2=1e-2)
     task["x_norm_test"] = torch.tensor([[0.5], [0.5], [-0.7]])
@@ -358,11 +361,9 @@ def test_gp_analytical_posterior_eig_floor_nugget_bound() -> None:
     task["_alpha"] = torch.cholesky_solve(task["y_train"].double().unsqueeze(-1), L_ff).squeeze(-1).float()
     post = gp_analytical_posterior(task)
 
-    assert post["min_eig"] < 1e-4, (
-        "test construction should produce a measured eigenvalue below the "
-        "mathematically-guaranteed nugget floor (a numerical artifact)"
+    assert post["min_eig"] == pytest.approx(nugget, rel=1e-6), (
+        "the duplicate test points should put the least eigenvalue on the nugget"
     )
-    assert post["repaired"], "nugget floor should have fired even though Sigma_post's own scale is tiny"
 
     Sigma_post = post["Sigma_post"].double()
     repaired_min_eig = torch.linalg.eigvalsh(Sigma_post).min().item()
@@ -436,6 +437,41 @@ def test_baseline_cache_round_trip(tiny_episode: dict[str, torch.Tensor], tmp_pa
         patience_per_ep=2,
     )
     assert load_baseline_cache(cache_path, other_fingerprint) == {}
+
+
+def test_real_data_cache_ignores_generator_config_and_pit_marginal(tmp_path: Path) -> None:
+    """An ERA5 entry is reused across data_cfg and PIT-marginal changes, not across fitting changes or for synthetic runs."""
+    cache_path = str(tmp_path / "baseline_cache.pt")
+    era5 = {"corpus_dir": "/corpus", "grid_size": 24, "n_context": 30, "standardize_y": True}
+    # As written before dbcca6d: the PIT marginal recorded, under the generator defaults of the day.
+    stored = {
+        "algo_version": 4,
+        "data_cfg": {"split_mode_probs": {"random": 1.0}},
+        "icl_rank": 128,
+        "n_steps_mle": 1000,
+        "era5": {**era5, "pit_k_folds": 10, "pit_marginal": "tabicl", "pit_marginal_identity": {"amp": False}},
+    }
+    key = episode_cache_key(live_generate=False, dataset_dir=None, seed=42, ep_i=0, source="era5")
+    save_baseline_entry(cache_path, stored, key, {"nlls": {}, "y_nlls": {}})
+
+    current = {
+        "algo_version": 4,
+        "data_cfg": {"split_mode_probs": {"random": 0.25}},
+        "icl_rank": 128,
+        "n_steps_mle": 1000,
+        "era5": dict(era5),
+    }
+    assert key in load_baseline_cache(cache_path, current)
+    # A fitting setting or the episode geometry still invalidates the entry.
+    assert load_baseline_cache(cache_path, {**current, "n_steps_mle": 999}) == {}
+    assert load_baseline_cache(cache_path, {**current, "icl_rank": 32}) == {}
+    assert load_baseline_cache(cache_path, {**current, "era5": {**era5, "grid_size": 16}}) == {}
+
+    # Synthetic fingerprints still compare data_cfg: there it decides the episodes.
+    synthetic = {key: value for key, value in stored.items() if key != "era5"}
+    save_baseline_entry(cache_path, synthetic, "live:seed42:idx0", {"nlls": {}, "y_nlls": {}})
+    synthetic_now = {key: value for key, value in current.items() if key != "era5"}
+    assert "live:seed42:idx0" not in load_baseline_cache(cache_path, synthetic_now)
 
 
 def test_failed_baseline_fit_still_yields_nan_parts_dict(

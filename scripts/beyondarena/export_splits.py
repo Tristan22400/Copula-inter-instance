@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from omegaconf import OmegaConf
@@ -39,7 +40,7 @@ DEFAULTS = {
 }
 
 
-def _time_values(col) -> np.ndarray:  # pd.Series -> float seconds (datetimes) or raw numbers
+def _time_values(col: Any) -> np.ndarray:  # pd.Series -> float seconds (datetimes) or raw numbers
     import pandas as pd
 
     if pd.api.types.is_datetime64_any_dtype(col):
@@ -50,7 +51,9 @@ def _time_values(col) -> np.ndarray:  # pd.Series -> float seconds (datetimes) o
     return pd.to_datetime(col, errors="coerce").astype("int64").to_numpy(dtype=np.float64) / 1e9
 
 
-def _numeric(frame, ref_categories: dict | None):  # categoricals -> codes against the training categories
+def _numeric(
+    frame: Any, ref_categories: dict | None
+) -> tuple[np.ndarray, dict]:  # categoricals -> codes against the training categories
     import pandas as pd
 
     out, cats = {}, {} if ref_categories is None else ref_categories

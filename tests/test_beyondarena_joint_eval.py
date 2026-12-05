@@ -100,8 +100,8 @@ def test_block_mean_coverage_needs_the_dependence() -> None:
 
     b, rho = 32, 0.5
     q = np.tile(norm.ppf(levels), (b, 1))
-    cov = {"indep": [], "exch": []}
-    es = {"indep": [], "exch": []}
+    cov: dict[str, list[float]] = {"indep": [], "exch": []}
+    es: dict[str, list[float]] = {"indep": [], "exch": []}
     for _ in range(200):
         y = np.sqrt(rho) * rng.standard_normal() + np.sqrt(1 - rho) * rng.standard_normal(b)
         eps = rng.standard_normal((500, b))

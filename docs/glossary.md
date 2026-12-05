@@ -91,8 +91,16 @@ default (`marginal.lora_all_layers=true`) instead puts LoRA on every 2-D weight,
 which makes tiers an ablation.
 
 **`z_train`, `z_test`.** PIT values of the context and query targets.
-`z_train` is an input to the copula backbone, and `z_test` is what the copula
-NLL scores.
+`z_test` is what the copula NLL scores. `z_train` is an input to the copula
+backbone only when `model.y_train_input=none` (see below).
+
+**`y_train_input`.** What the copula backbone and the mixture gate read at the
+context rows. `replace` (the default since 2026-12-05): the per-episode z-scored raw
+target `(y_train - mean) / std`, not `z_train`. `none`: the PIT `z_train` (every
+checkpoint trained before that date; a checkpoint without the key loads as `none`).
+`append`: both, `y_train` as an extra input column. Resuming a checkpoint keeps its
+own value. At matched K (1-10, SCM prior, 100k steps) `replace` matches `none` on the
+synthetic GP cells and is 0.01-0.02 nats better on ERA5.
 
 **`z_train_source`.** Which marginal produces the PIT for generated episodes:
 `analytic`, `tabicl`, `tabicl_split` (query scored against a disjoint

@@ -72,8 +72,12 @@ def _sigma_diagnostics(
     test_mask: torch.Tensor,
     include_oracle_copula: bool = True,
     mixture: GaussianCopulaMixture | None = None,
+    mean: torch.Tensor | None = None,
 ) -> None:
-    """Per-task copula NLL (when requested), W/s norms and Sigma entry statistics."""
+    """Per-task copula NLL (when requested), W/s norms and Sigma entry statistics.
+
+    mean: optional (B, N_max) predicted z-space mean (predict_mean, K = 1).
+    """
     n_test = test_mask.sum(-1).float()  # (B,)
     valid = n_test >= 2
     if not valid.any():
@@ -92,9 +96,10 @@ def _sigma_diagnostics(
             S_safe = S_safe + 1e-4 * eye
             L = torch.linalg.cholesky(S_safe)
         log_det = 2.0 * L.diagonal(dim1=-2, dim2=-1).clamp_min(1e-12).log().sum(-1)
-        tmp = torch.linalg.solve_triangular(L, z_test.unsqueeze(-1), upper=False)
+        z_c = z_test if mean is None else (z_test - mean) * test_mask  # z - m, 0 on padding
+        tmp = torch.linalg.solve_triangular(L, z_c.unsqueeze(-1), upper=False)
         S_inv_z = torch.linalg.solve_triangular(L.mT, tmp, upper=True).squeeze(-1)
-        cop = 0.5 * (log_det + (z_test * S_inv_z).sum(-1) - (z_test**2).sum(-1)) / n_safe
+        cop = 0.5 * (log_det + (z_c * S_inv_z).sum(-1) - (z_test**2).sum(-1)) / n_safe
         _extend_valid(acc.cop_per_task, cop, valid)
 
     # W row norms and s means over valid test rows (no s for tanhnorm).
@@ -111,6 +116,12 @@ def _sigma_diagnostics(
     ri, ci = torch.triu_indices(N, N, offset=1, device=Sigma.device)
     valid_off = mask_2d[:, ri, ci]  # (B, n_pairs) bool
     acc.sigma_off.extend(Sigma[:, ri, ci][valid_off].cpu().tolist())
+
+
+def _pred_mean(out: dict) -> torch.Tensor | None:
+    """The predicted z-space mean of a forward-pass dict in float32, or None for the zero-mean model."""
+    m = out.get("m")
+    return None if m is None else m.float()
 
 
 def _single_episode_nll(
@@ -131,11 +142,12 @@ def _single_episode_nll(
         "x_test": batch["x_test"][b : b + 1, :n_te],
         "y_train": batch["y_train"][b : b + 1, :n_tr],
     }
-    Sigma = _scoring_copula(model(sub_batch), cfg, jitter)
+    out = model(sub_batch)
+    Sigma = _scoring_copula(out, cfg, jitter)
     z_test = z_cache["z_test"][b, :n_te].to(device).unsqueeze(0)
     log_pdf = z_cache["log_pdf_test"][b, :n_te].to(device).unsqueeze(0)
     mask = torch.ones(1, n_te, dtype=torch.bool, device=device)
-    return y_space_nll(Sigma, z_test, log_pdf, mask)
+    return y_space_nll(Sigma, z_test, log_pdf, mask, mean=_pred_mean(out))
 
 
 def _add_posterior_ceiling(acc: _ValAccumulators, episode: dict, Sigma_b: torch.Tensor, n: int) -> None:
@@ -197,19 +209,26 @@ def _score_val_batch(
         mask = batch["test_mask"]
         count = mask.sum(-1)
         denom = count.clamp_min(1)
-        copula = -copula_log_density(factors, z_test_an, mask) / denom
+        copula = -copula_log_density(factors, z_test_an, mask, _pred_mean(out)) / denom
         marginal = -log_pdf_an.masked_fill(~mask, 0).sum(-1) / denom
         _extend_valid(acc.tabicl_copula, copula, count > 0)
         _extend_valid(acc.tabicl_marginal, marginal, count > 0)
         _extend_valid(acc.tabicl_total, copula + marginal, count > 0)
 
     if score_oracle:
-        parts_o = y_space_nll(prediction, z_test_an, log_pdf_an, batch["test_mask"])
+        parts_o = y_space_nll(prediction, z_test_an, log_pdf_an, batch["test_mask"], mean=_pred_mean(out))
         acc.oracle_total.append(parts_o["total"].item())
         acc.oracle_copula.append(parts_o["copula"].item())
 
     _sigma_diagnostics(
-        acc, out, Sigma, z_test_an, batch["test_mask"], include_oracle_copula=score_copula_dispersion, mixture=mixture
+        acc,
+        out,
+        Sigma,
+        z_test_an,
+        batch["test_mask"],
+        include_oracle_copula=score_copula_dispersion,
+        mixture=mixture,
+        mean=_pred_mean(out),
     )
 
     for b in range(Sigma.shape[0]):
@@ -233,9 +252,12 @@ def _posterior_probe_pass(
 ) -> None:
     """Fill the Bayes-optimal ceiling from the separately drawn posterior_probe."""
     pb = posterior_probe["batch"]
-    prediction = _scoring_copula(model(pb), cfg, jitter)
+    out_p = model(pb)
+    prediction = _scoring_copula(out_p, cfg, jitter)
     Sigma_p = prediction.correlation_summary() if isinstance(prediction, GaussianCopulaMixture) else prediction
-    parts_p = y_space_nll(prediction, pb["z_test"].float(), pb["log_pdf_test"].float(), pb["test_mask"])
+    parts_p = y_space_nll(
+        prediction, pb["z_test"].float(), pb["log_pdf_test"].float(), pb["test_mask"], mean=_pred_mean(out_p)
+    )
     acc.oracle_total.append(parts_p["total"].item())
     acc.oracle_copula.append(parts_p["copula"].item())
     for b, ep in enumerate(posterior_probe["episodes"]):
@@ -327,8 +349,11 @@ def _kernel_fit_metrics(
     """One kernel-family probe: analytic-z NLL, its ceiling and, if cached, the TabICL-marginal NLL."""
     metrics: dict = {}
     sbatch = probe_s["batch"]
-    Sigma_s = _scoring_copula(model(sbatch), cfg, jitter)
-    parts_s = y_space_nll(Sigma_s, sbatch["z_test"].float(), sbatch["log_pdf_test"].float(), sbatch["test_mask"])
+    out_s = model(sbatch)
+    Sigma_s = _scoring_copula(out_s, cfg, jitter)
+    parts_s = y_space_nll(
+        Sigma_s, sbatch["z_test"].float(), sbatch["log_pdf_test"].float(), sbatch["test_mask"], mean=_pred_mean(out_s)
+    )
     tot_s = parts_s["total"].item()
     metrics[f"oracle_diag/kernel_fit/{family}/copula_nll"] = parts_s["copula"].item()
     metrics[f"oracle_diag/kernel_fit/{family}/total_nll"] = tot_s
@@ -387,7 +412,9 @@ def _size_fit_cell(model: nn.Module, cfg: DictConfig, jitter: float, cell: dict,
     model_copula = np.full(n_eps, np.nan)
     for start in range(0, n_eps, chunk_size):
         sub = {k: v[start : start + chunk_size] for k, v in batch.items()}
-        Sigma = _scoring_copula(model(sub), cfg, jitter)
+        out_c = model(sub)
+        mean_c = _pred_mean(out_c)
+        Sigma = _scoring_copula(out_c, cfg, jitter)
         for i in range(sub["z_test"].shape[0]):
             episode = slice(i, i + 1)
             parts = y_space_nll(
@@ -395,6 +422,7 @@ def _size_fit_cell(model: nn.Module, cfg: DictConfig, jitter: float, cell: dict,
                 sub["z_test"][i : i + 1].float(),
                 sub["log_pdf_test"][i : i + 1].float(),
                 sub["test_mask"][i : i + 1],
+                mean=None if mean_c is None else mean_c[i : i + 1],
             )
             model_total[start + i] = parts["total"].item()
             model_copula[start + i] = parts["copula"].item()
@@ -493,7 +521,9 @@ def _era5_fit_metrics(model: nn.Module, cfg: DictConfig, jitter: float, era5_val
     region_gp_baseline_total: dict[str, list[float]] = {}
     for region, probe in era5_val_batches.items():
         if "nll_test_z" in probe:
-            Sigma_e = _scoring_copula(model(probe["batch"]), cfg, jitter)
+            out_e = model(probe["batch"])
+            mean_e = _pred_mean(out_e)
+            Sigma_e = _scoring_copula(out_e, cfg, jitter)
             idx = torch.as_tensor(
                 probe["nll_test_idx"],
                 dtype=torch.long,
@@ -505,7 +535,13 @@ def _era5_fit_metrics(model: nn.Module, cfg: DictConfig, jitter: float, era5_val
                 else Sigma_e.index_select(1, idx).index_select(2, idx)
             )
             z_nll, log_pdf_nll = probe["nll_test_z"], probe["nll_test_log_pdf"]
-            parts_e = y_space_nll(Sigma_nll, z_nll, log_pdf_nll, torch.ones_like(z_nll, dtype=torch.bool))
+            parts_e = y_space_nll(
+                Sigma_nll,
+                z_nll,
+                log_pdf_nll,
+                torch.ones_like(z_nll, dtype=torch.bool),
+                mean=None if mean_e is None else mean_e.index_select(1, idx),
+            )
             y_total = parts_e["total"].item()
             y_marginal = parts_e["marginal"].item()
             y_copula = parts_e["copula"].item()

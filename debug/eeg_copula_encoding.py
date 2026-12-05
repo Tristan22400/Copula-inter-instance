@@ -56,7 +56,7 @@ def main() -> None:
             ctr_t = torch.from_numpy(ctr.astype(np.float32)).to(dev)
             cte_t = torch.from_numpy(cte.astype(np.float32)).to(dev)
             with torch.no_grad():
-                prediction = _copula_factor(models.copula, ctr_t, pit["z_train"], cte_t)
+                prediction = _copula_factor(models.copula, ctr_t, pit["z_train"], cte_t, y_tr)
             sc = episode_scores(
                 log_pdf, -copula_log_density(prediction, z, torch.ones_like(z, dtype=torch.bool)).cpu().numpy()
             )

@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import contextlib
 import os
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Iterator
 
 import numpy as np
@@ -57,6 +58,8 @@ from copula_inter.marginal.pit import (
 from eval.baselines.autoregressive import (
     ar_parts_from_log_pdf,
     autoregressive_log_pdf,
+    backend_autoregressive_log_pdf,
+    backend_teacher_forced_log_pdf,
 )
 from eval.baselines.classical import (
     assert_shared_z_test,
@@ -65,6 +68,7 @@ from eval.baselines.classical import (
     expected_baseline_keys,
     save_baseline_entry,
 )
+from eval.baselines.extra import is_extra_key, np_episode_rows
 from eval.results import (
     NAN_PARTS as _NAN_PARTS,
 )
@@ -160,11 +164,16 @@ def _eval_icl_episode(
             )  # (1, N, N)
         R_icl = Sigma_icl[0, :N, :N]
         test_mask = torch.ones(1, N, dtype=torch.bool, device=device)
-        nlls["icl"] = (
-            corr_nll_single(R_icl, z_test)
-            if mixture is None
-            else -float(copula_log_density(mixture, z_test.unsqueeze(0), test_mask)) / N
-        )
+        # predict_mean checkpoints (K = 1 only): z_test ~ N(m, R), so both scores shift the quadratic term by m.
+        m_icl = out["m"][:, :N].float() if "m" in out else None
+        if mixture is not None:
+            nlls["icl"] = -float(copula_log_density(mixture, z_test.unsqueeze(0), test_mask)) / N
+        elif m_icl is None:
+            nlls["icl"] = corr_nll_single(R_icl, z_test)
+        else:
+            nlls["icl"] = y_space_nll(
+                Sigma_icl[:, :N, :N], z_test.unsqueeze(0), torch.zeros_like(z_test).unsqueeze(0), test_mask, mean=m_icl
+            )["copula"].item()
         R_dict["icl"] = R_icl
         if marginal_pit is not None:
             icl_parts = y_space_nll(
@@ -172,6 +181,7 @@ def _eval_icl_episode(
                 marginal_pit["z_test"].to(device).unsqueeze(0),
                 marginal_pit["log_pdf_test"].to(device).unsqueeze(0),
                 test_mask,
+                mean=m_icl,
             )
             icl_y_parts = {k: v.item() for k, v in icl_parts.items()}
     except Exception as exc:
@@ -319,6 +329,10 @@ class _EvalContext:
     # Baseline cache path, or None when caching is off.
     baseline_cache: str | None
     fingerprint: dict
+    # Amortized neural-process baselines, {"np_<label>": model} (eval/baselines/extra.py).
+    np_models: dict[str, Any] = field(default_factory=dict)
+    # False with baselines.cache_readonly: cached fits are read, new fits are kept in memory only.
+    cache_writable: bool = True
 
 
 def _prefit_baselines(ctx: _EvalContext, episode_plan: list[_PlannedEpisode], cache_entries: dict) -> dict[str, dict]:
@@ -350,7 +364,7 @@ def _prefit_baselines(ctx: _EvalContext, episode_plan: list[_PlannedEpisode], ca
             pending,
             ctx.fit_kwargs,
             n_workers,
-            ctx.baseline_cache,
+            ctx.baseline_cache if getattr(ctx, "cache_writable", True) else None,
             ctx.fingerprint,
             fitted,
         )
@@ -379,7 +393,7 @@ def _episode_baselines(
             **ctx.fit_kwargs,
         )
     baseline_R = {k: v.to(device) for k, v in baseline_R.items()}
-    if ctx.baseline_cache is not None:
+    if ctx.baseline_cache is not None and getattr(ctx, "cache_writable", True):
         save_baseline_entry(
             ctx.baseline_cache,
             ctx.fingerprint,
@@ -413,32 +427,69 @@ def _episode_marginal_pit(ctx: _EvalContext, ep: dict, ep_i: int) -> dict[str, T
     return marginal_pit
 
 
-def _add_autoregressive_log_pdf(ctx: _EvalContext, ep: dict, local_i: int, ep_i: int) -> None:
-    """Store the teacher-forced autoregressive chain's log-densities in ep (ERA5 precomputes them)."""
+def _wants_autoregressive(ctx: _EvalContext, ep: dict, local_i: int) -> bool:
+    """Whether episode local_i still needs its chain (on, within autoregressive.n_episodes, not precomputed)."""
+    spec = ctx.spec.autoregressive
+    if not spec.enabled or "ar_log_pdf" in ep:
+        return False
+    return spec.n_episodes is None or local_i < spec.n_episodes
+
+
+def _add_backend_autoregressive_log_pdfs(ctx: _EvalContext, planned: list[_PlannedEpisode]) -> None:
+    """Store a generic backend's teacher-forced chain in every planned episode that needs one, in one batched pass.
+
+    Steps of every episode with the same context size share a forward
+    (backend_teacher_forced_log_pdf), so the chain costs a few large forwards
+    per context size instead of N small sequential ones per episode. Sampled
+    chains and TabICL keep the per-episode path (_add_autoregressive_log_pdf).
+    """
     spec = ctx.spec
-    if not spec.autoregressive.enabled or "ar_log_pdf" in ep:
+    if ctx.marginal_backend is None or spec.autoregressive.conditioning != "teacher_forcing":
         return
-    if spec.autoregressive.n_episodes is not None and local_i >= spec.autoregressive.n_episodes:
+    todo = [p for p in planned if _wants_autoregressive(ctx, p.ep, p.local_i) and p.ep["x_norm_train"].shape[0] >= 2]
+    if not todo:
         return
-    if ctx.tabicl_marginal is None:
-        raise RuntimeError("autoregressive scoring needs the loaded TabICL marginal")
-    device = ctx.device
-    ep["ar_log_pdf"] = (
-        autoregressive_log_pdf(
-            ctx.tabicl_marginal,
-            ep["x_norm_train"].to(device).unsqueeze(0),
-            ep["y_train"].to(device).unsqueeze(0),
-            ep["x_norm_test"].to(device).unsqueeze(0),
-            ep["y_test"].to(device).unsqueeze(0),
-            order=spec.autoregressive.order,
-            conditioning=spec.autoregressive.conditioning,
-            max_context=spec.autoregressive.max_context,
-            seed=spec.seed,
-            episode_indices=[ep_i],
-        )["log_pdf"][0]
-        .detach()
-        .cpu()
+    t0 = time.time()
+    print(f"\n[ar] {ctx.marginal_backend} teacher-forced chain on {len(todo)} episodes, steps batched by context size")
+    outs = backend_teacher_forced_log_pdf(
+        ctx.marginal_backend,
+        ctx.marginal_regressor,
+        [(p.ep["x_norm_train"], p.ep["y_train"], p.ep["x_norm_test"], p.ep["y_test"]) for p in todo],
+        order=spec.autoregressive.order,
+        max_context=spec.autoregressive.max_context,
+        seed=spec.seed,
+        episode_indices=[p.ep_i for p in todo],
+        progress_every_s=60.0,
     )
+    for p, o in zip(todo, outs):
+        p.ep["ar_log_pdf"] = o["log_pdf"].float()
+    n_steps = sum(int(p.ep["x_norm_test"].shape[0]) for p in todo)
+    print(f"[ar] done: {n_steps} episode-steps in {time.time() - t0:.0f} s", flush=True)
+
+
+def _add_autoregressive_log_pdf(ctx: _EvalContext, ep: dict, local_i: int, ep_i: int) -> None:
+    """Store the autoregressive chain's log-densities in ep (ERA5 and the batched backend pass precompute them)."""
+    spec = ctx.spec
+    if not _wants_autoregressive(ctx, ep, local_i):
+        return
+    device = ctx.device
+    kw: dict[str, Any] = dict(
+        order=spec.autoregressive.order,
+        conditioning=spec.autoregressive.conditioning,
+        max_context=spec.autoregressive.max_context,
+        seed=spec.seed,
+        episode_indices=[ep_i],
+    )
+    tensors = [ep[k].to(device).unsqueeze(0) for k in ("x_norm_train", "y_train", "x_norm_test", "y_test")]
+    if ctx.marginal_backend is not None:
+        if tensors[0].shape[1] < 2:
+            return
+        out = backend_autoregressive_log_pdf(ctx.marginal_backend, ctx.marginal_regressor, *tensors, **kw)
+    elif ctx.tabicl_marginal is not None:
+        out = autoregressive_log_pdf(ctx.tabicl_marginal, *tensors, **kw)
+    else:
+        raise RuntimeError("autoregressive scoring needs a loaded marginal (TabICL or a generic backend)")
+    ep["ar_log_pdf"] = out["log_pdf"][0].detach().float().cpu()
 
 
 def _baselines_in_raw_nats(ep: dict, baselines: _BaselineResults) -> _BaselineResults:
@@ -803,6 +854,32 @@ def _print_episode(
         )
 
 
+def optional_rows(ctx: _EvalContext, ep: dict, extra: _BaselineResults | None) -> _BaselineResults:
+    """The optional rows of one episode in raw nats: the statistical ones (extra) and the NPs (ctx.np_models).
+
+    Both are fitted on ep's (possibly standardized) y like the classical rows, so they get the
+    same shift to raw nats. They depend on nothing else the episode's score computes, so a
+    cached score can be completed with them (eval_checkpoint's results-cache reuse).
+    """
+    ext_nlls: dict[str, float] = dict(extra[0]) if extra is not None else {}
+    ext_R: dict[str, Tensor] = dict(extra[1]) if extra is not None else {}
+    ext_y: dict[str, dict[str, float]] = dict(extra[2]) if extra is not None else {}
+    np_models = getattr(ctx, "np_models", None)
+    if np_models:
+        np_nlls, np_R, np_y = np_episode_rows(np_models, ep, ctx.device)
+        ext_nlls, ext_R, ext_y = {**ext_nlls, **np_nlls}, {**ext_R, **np_R}, {**ext_y, **np_y}
+    ext_nlls, ext_R, ext_y = _baselines_in_raw_nats(ep, (ext_nlls, ext_R, ext_y))
+    return ext_nlls, {k: v.to(ctx.device) for k, v in ext_R.items()}, ext_y
+
+
+def with_optional_rows(cached: dict, rows: _BaselineResults) -> dict:
+    """A cached scored episode whose optional rows are replaced by rows (stale optional rows dropped)."""
+    nlls, _, y = rows
+    keep_n = {k: v for k, v in cached["nlls"].items() if not is_extra_key(k)}
+    keep_t = {k: v for k, v in cached["total_nlls"].items() if not is_extra_key(k)}
+    return {**cached, "nlls": {**keep_n, **nlls}, "total_nlls": {**keep_t, **y}}
+
+
 @dataclass
 class _EpisodeScore:
     nlls: dict[str, float]  # copula NLL per method (shared z_test), incl. best_baseline
@@ -821,11 +898,18 @@ def _score_episode(
     ep_i: int,
     fit_seed: int,
     baselines: _BaselineResults,
+    extra: _BaselineResults | None = None,
 ) -> _EpisodeScore:
-    """Score one episode: the ICL model, the oracle and every baseline, then the nested-CV best baseline."""
+    """Score one episode: the ICL model, the oracle and every baseline, then the nested-CV best baseline.
+
+    extra: the optional statistical rows (eval/baselines/extra.py), fitted like the classical ones on
+    ep's y. They and the neural-process rows (ctx.np_models) join every table but not the
+    nested-CV best-of-baselines selection or the plug-in rows.
+    """
     spec, device = ctx.spec, ctx.device
     marginal_pit = _episode_marginal_pit(ctx, ep, ep_i)
     _add_autoregressive_log_pdf(ctx, ep, local_i, ep_i)
+    ext_nlls, ext_R, ext_y = optional_rows(ctx, ep, extra)
     # Shift the standardized-y baseline rows to raw nats before adding the zero-mean GP
     # rows, which are scored on marginal_pit and already in raw nats.
     baselines = _baselines_in_raw_nats(ep, baselines)
@@ -843,7 +927,7 @@ def _score_episode(
     R_scored = {**baseline_R, **icl_R, **({"oracle": R_oracle} if R_oracle is not None else {})}
     attainable_rows, efficiency = _attainable_rows(ctx, ep, ep_i, marginal_pit, R_scored, {**baseline_nlls, **icl_nlls})
     total_nlls = _total_nll_rows(
-        ep, {**baseline_y_nlls, **plugin_rows, **attainable_rows}, icl_y_parts, y_space_nlls, marginal_pit
+        ep, {**baseline_y_nlls, **ext_y, **plugin_rows, **attainable_rows}, icl_y_parts, y_space_nlls, marginal_pit
     )
     meta = {
         "ep_i": ep_i,
@@ -860,8 +944,8 @@ def _score_episode(
         meta["episode"] = ep["real_meta"]
         # The marginal-calibration gate reads these.
         meta["z_test"] = [float(z) for z in ep["z_test"].tolist()]
-    nlls = {**baseline_nlls, **icl_nlls}
-    R_dict = {**baseline_R, **icl_R}
+    nlls = {**baseline_nlls, **ext_nlls, **icl_nlls}
+    R_dict = {**baseline_R, **ext_R, **icl_R}
 
     # Best fitted baseline per episode, selected by nested CV over the test points.
     holdout_seed = (spec.seed * 1_000_003 + ep_i) % (2**31 - 1)

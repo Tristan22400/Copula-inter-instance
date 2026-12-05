@@ -49,7 +49,7 @@ def main() -> None:
             x_tr, y_tr, x_te, y_te = _tensors(batch, dev)
             with torch.no_grad():
                 pit = _pit(models, x_tr, y_tr, x_te, y_te, 5, seed=b_no)
-                prediction = _copula_factor(models.copula, x_tr, pit["z_train"], x_te)
+                prediction = _copula_factor(models.copula, x_tr, pit["z_train"], x_te, y_tr)
             z = pit["z_test"].float()
             zs.append(z.double().cpu().numpy())
             lps.append(pit["log_pdf_test"].double().cpu().numpy())

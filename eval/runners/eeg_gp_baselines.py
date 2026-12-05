@@ -154,10 +154,15 @@ def _fit_gp(spec: EegGpBaselinesSpec, x_tr: np.ndarray, y_tr: np.ndarray, x_te: 
             fits.append(None)
             lml.append(-np.inf)
     best = int(np.argmax(lml))
-    f = fits[best]
-    if f is None:
+    best_fit = fits[best]
+    if best_fit is None:
         raise RuntimeError("every GP kernel failed")
-    return {"mean": f["mean"].double() * sd + mu, "Sigma": f["Sigma"].double() * sd**2, "kernel": best, "log_ml": lml}
+    return {
+        "mean": best_fit["mean"].double() * sd + mu,
+        "Sigma": best_fit["Sigma"].double() * sd**2,
+        "kernel": best,
+        "log_ml": lml,
+    }
 
 
 def _gp_parts(mean: torch.Tensor, Sigma: torch.Tensor, y: torch.Tensor) -> dict[str, float]:

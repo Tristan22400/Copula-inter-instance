@@ -55,6 +55,7 @@ def _forward_and_loss(
         batch["z_test"].float(),
         batch["log_pdf_test"].float(),
         batch["test_mask"],
+        mean=out["m"].float() if "m" in out else None,
     )
     loss = nll_weight * parts["total"]
 

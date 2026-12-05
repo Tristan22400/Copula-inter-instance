@@ -75,6 +75,7 @@ Top-level modules are the command-line entry points plus a few shared utilities:
 | Module | Role |
 |---|---|
 | `train.py` | `python -m copula_inter.train`: setup phases, then the training loop |
+| `train_np.py` | `python -m copula_inter.train_np`: train a neural-process baseline on the same episode stream |
 | `generate_pit_dataset.py` | `python -m copula_inter.generate_pit_dataset`: write episodes to disk as shards |
 | `finetune_marginal.py` | `python -m copula_inter.finetune_marginal`: Phase-A marginal fine-tuning |
 | `diag_kernels.py` | `python -m copula_inter.diag_kernels`: sanity-check every kernel's `R_star` |
@@ -118,6 +119,10 @@ Subpackages:
 - **`baselines/`** holds classical references that training validation also needs.
   - `gp_mle.py`: MAP-fitted gpytorch GP.
   - `classical_kernels.py`: fixed-kernel correlations.
+- **`neural_process/`** holds the amortized neural-process baselines.
+  - `model.py`: `TransformerNP` and its heads (TNP-D, low-rank Gaussian NP, Gaussian copula NP, its mixture-of-Gaussian-copulas variant scored with `copula.loss.copula_log_density`, TNP-A with spline flows), `np_log_prob`.
+  - `flows.py`: the elementwise rational-quadratic spline.
+  - `checkpoint.py`: save and load (`python -m copula_inter.train_np` trains them).
 - **`training/`** runs the copula training loop.
   - `setup.py`: build the data loaders, model, optimizer and probes.
   - `step.py`: schedule and one optimizer step.
@@ -135,7 +140,7 @@ Subpackages:
 | `runners/` | One Hydra entry point per runner (`python -m eval.runners.<name>`), each with a typed dataclass config composed from `conf/eval/<name>.yaml` |
 | `runners/eval_checkpoint.py` | The main comparison: model vs. classical baselines, synthetic or real-ERA5 episodes |
 | `runners/grid_score.py` | Paired checkpoint comparisons on saved synthetic grids, with PIT overlays, a stored GP oracle and optional nested query-size sweeps |
-| `baselines/` | Baseline tables (`classical.py`, with its per-episode cache), CV best-of-baselines (`prefit.py`), the autoregressive row |
+| `baselines/` | Baseline tables (`classical.py`, with its per-episode cache), CV best-of-baselines (`prefit.py`), the autoregressive row; optional statistical baselines (`statistical.py`) and neural-process rows, with their own caches (`extra.py`) |
 | `data/era5_episodes.py` | Real-ERA5 evaluation episodes |
 | `data/episode_packaging.py` | The PIT / autoregressive chain / `standardize_y` packaging shared by ERA5 and every real dataset |
 | `data/real/` | Real-data benchmark episodes for `eval_checkpoint real.dataset=<name>`: one module per dataset (`load`, `draw`, `fingerprint`; contract in `base.py`), raw files under `REAL_DATA_DIR/<name>/` |
@@ -165,7 +170,9 @@ checkpoints use TabICL's own `{"config", "state_dict"}` format (plus a `"backbon
 tag for non-TabICL backbones), so they load wherever a TabICL checkpoint does.
 `checkpoint_registry.py` maps short names to paths under `checkpoints/`:
 `CHECKPOINT_FAMILIES` holds copula runs (iterated by `spatial_correlation_eval command.checkpoints=all`) and
-`MARGINAL_FAMILIES` holds Phase-A runs. Keep the two separate.
+`MARGINAL_FAMILIES` holds Phase-A runs. Keep the two separate. Neural-process baselines
+(`copula_inter.train_np`) have a third registry, `NP_FAMILIES`, read by eval's
+`neural_process.ckpts`; their checkpoints store `{"step", "np_config", "state_dict", ...}`.
 
 ## Third-party code
 

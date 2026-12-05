@@ -96,7 +96,7 @@ def run_task(
     x_train_norm, x_test_norm = normalize_features(context_coords, coords)
     x_nll_test_norm = x_test_norm[nll_test_idx]
 
-    R_pred_true = _forward_correlation(model, device, x_train_norm, z_train_true, x_test_norm)
+    R_pred_true = _forward_correlation(model, device, x_train_norm, z_train_true, x_test_norm, context_values)
     rho_pred_true = bin_correlation_by_distance(R_pred_true, dist, bin_edges)
 
     # Reference NLL with the true marginal N(0, true_cov_ii).
@@ -128,7 +128,7 @@ def run_task(
         )
         gap = _z_train_gap(z_train_true, z_hat)
 
-        R_pred = _forward_correlation(model, device, x_train_norm, z_hat, x_test_norm)
+        R_pred = _forward_correlation(model, device, x_train_norm, z_hat, x_test_norm, context_values)
         rho_pred = bin_correlation_by_distance(R_pred, dist, bin_edges)
         gap["spatial_model_r2"] = weighted_r2(rho_pred, rho_true, pair_counts)
         gap["spatial_shape_corr"] = weighted_corr(rho_pred, rho_true, pair_counts)

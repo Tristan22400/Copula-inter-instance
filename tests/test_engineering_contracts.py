@@ -98,6 +98,9 @@ def test_manifest_rejects_changed_settings_and_checkpoint_bytes(tmp_path: Path) 
     assert ensure_manifest(directory, spec) == first
     cfg.data.resume = True
     assert ensure_manifest(directory, generation_spec(cfg, str(checkpoint))) == first
+    manifest_path = directory / "manifest.json"
+    manifest_path.write_text(json.dumps({**first, "notes": "free text outside the identity"}))
+    assert ensure_manifest(directory, generation_spec(cfg, str(checkpoint))) == first
     cfg.seed = 8
     with pytest.raises(ValueError, match="identity mismatch"):
         ensure_manifest(directory, generation_spec(cfg, str(checkpoint)))

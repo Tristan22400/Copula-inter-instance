@@ -93,3 +93,129 @@ def resolve_marginal_checkpoint(name_or_path: str) -> str:
         return os.path.join(_CHECKPOINTS_ROOT, entry["dir"], entry["filename"])
     step = int(step_str) if step_str else entry["default_step"]
     return os.path.join(_CHECKPOINTS_ROOT, entry["dir"], f"step_{step:07d}.pt")
+
+
+# Neural-process baselines (copula_inter.train_np): TransformerNP checkpoints scored by
+# eval_checkpoint's neural_process.ckpts, kept separate from the copula and marginal families.
+# name -> {dir, default_step, label, domain[, auto]}; dir is relative to checkpoints/.
+# domain: the episodes the model is meant for ("synthetic" or "era5"); eval_checkpoint's
+# neural_process.ckpts=[auto] scores every family of the run's domain whose "auto" is not False.
+NP_FAMILIES: dict[str, dict[str, Any]] = {
+    # GP prior generated live (conf/train_np.yaml), dim 256, depth 6, 200k steps, batch 32.
+    "np-tnpd-gp": {
+        "dir": "extra-baselines/np_diag_gp",
+        "default_step": 200000,
+        "label": "TNP-D (GP prior)",
+        "domain": "synthetic",
+    },
+    "np-tnpa-gp": {
+        "dir": "extra-baselines/np_ar_spline_gp",
+        "default_step": 200000,
+        "label": "TNP-A, spline flow (GP prior)",
+        "domain": "synthetic",
+    },
+    "np-gnp-gp": {
+        "dir": "extra-baselines/np_lowrank_gp",
+        "default_step": 200000,
+        "label": "GNP, low-rank (GP prior)",
+        "domain": "synthetic",
+    },
+    "np-gcnp-gp": {
+        "dir": "extra-baselines/np_gcnp_gp",
+        "default_step": 200000,
+        "label": "GCNP, spline (GP prior)",
+        "domain": "synthetic",
+    },
+    # TNP-A at dim 384, depth 8, 300k steps.
+    "np-tnpa-v2-gp": {
+        "dir": "extra-baselines/np_ar_spline_gp_v2",
+        "default_step": 300000,
+        "label": "TNP-A v2, spline flow (GP prior)",
+        "domain": "synthetic",
+    },
+    # Mixture-of-Gaussian-copulas heads on the GP prior: stopped at 70k / 60k of 200k steps.
+    "np-gcnp-mix-gp": {
+        "dir": "extra-baselines/np_gcnp_mix_gp",
+        "default_step": 70000,
+        "label": "GCNP mixture (GP prior, 70k steps)",
+        "domain": "synthetic",
+        "auto": False,
+    },
+    "np-gcnp-mixmeans-gp": {
+        "dir": "extra-baselines/np_gcnp_mixmeans_gp",
+        "default_step": 60000,
+        "label": "GCNP mixture + means (GP prior, 60k steps)",
+        "domain": "synthetic",
+        "auto": False,
+    },
+    # SCM + GP residual shards (experiment=scm_residual), the copula model's training episodes, 200k steps.
+    "np-gnp-scm": {
+        "dir": "extra-baselines/np_lowrank_scm",
+        "default_step": 200000,
+        "label": "GNP, low-rank (SCM prior)",
+        "domain": "synthetic",
+    },
+    "np-gcnp-scm": {
+        "dir": "extra-baselines/np_gcnp_scm",
+        "default_step": 200000,
+        "label": "GCNP, spline (SCM prior)",
+        "domain": "synthetic",
+    },
+    "np-gcnp-mix-scm": {
+        "dir": "extra-baselines/np_gcnp_mix_scm",
+        "default_step": 200000,
+        "label": "GCNP mixture (SCM prior)",
+        "domain": "synthetic",
+    },
+    "np-gcnp-mixmeans-scm": {
+        "dir": "extra-baselines/np_gcnp_mixmeans_scm",
+        "default_step": 200000,
+        "label": "GCNP mixture + means (SCM prior)",
+        "domain": "synthetic",
+    },
+    # The GP-prior models above, fine-tuned 10k steps on live ERA5 episodes (1990-2022 corpus).
+    "np-tnpd-era5ft": {
+        "dir": "extra-baselines/np_diag_era5ft",
+        "default_step": 10000,
+        "label": "TNP-D (ERA5 ft)",
+        "domain": "era5",
+    },
+    "np-tnpa-era5ft": {
+        "dir": "extra-baselines/np_ar_spline_era5ft",
+        "default_step": 10000,
+        "label": "TNP-A, spline flow (ERA5 ft)",
+        "domain": "era5",
+    },
+    "np-gnp-era5ft": {
+        "dir": "extra-baselines/np_lowrank_era5ft",
+        "default_step": 10000,
+        "label": "GNP (ERA5 ft)",
+        "domain": "era5",
+    },
+    "np-gcnp-era5ft": {
+        "dir": "extra-baselines/np_gcnp_era5ft",
+        "default_step": 10000,
+        "label": "GCNP (ERA5 ft)",
+        "domain": "era5",
+    },
+}
+NP_DOMAINS = ("synthetic", "era5")
+
+
+def np_auto_families(domain: str) -> list[str]:
+    """The NP_FAMILIES names neural_process.ckpts=[auto] scores on episodes of this domain."""
+    if domain not in NP_DOMAINS:
+        raise ValueError(f"Unknown NP domain {domain!r}; expected one of {NP_DOMAINS}")
+    return [name for name, e in NP_FAMILIES.items() if e["domain"] == domain and e.get("auto", True)]
+
+
+def resolve_np_checkpoint(name_or_path: str) -> str:
+    """Resolve an NP checkpoint token: an existing path (or *.pt) unchanged, else "family[:step]" of NP_FAMILIES."""
+    if os.path.exists(name_or_path) or name_or_path.endswith(".pt") or os.sep in name_or_path:
+        return name_or_path
+    family, _, step_str = name_or_path.partition(":")
+    if family not in NP_FAMILIES:
+        raise ValueError(f"Unknown NP checkpoint family '{family}' (NP_FAMILIES: {sorted(NP_FAMILIES)}).")
+    entry = NP_FAMILIES[family]
+    step = int(step_str) if step_str else entry["default_step"]
+    return os.path.join(_CHECKPOINTS_ROOT, entry["dir"], f"step_{step:07d}.pt")

@@ -92,3 +92,22 @@ def test_lowrank_nll_all_padding_is_zero_and_differentiable() -> None:
     out = y_space_nll(low_rank_correlation_factor(Wg, s), z, log_pdf, mask)
     assert out["total"].item() == 0.0
     out["total"].backward()
+
+
+def test_mean_shifts_only_the_quadratic_term() -> None:
+    """copula = 0.5 [log|S| + (z-m)' S^-1 (z-m) - z'z] / n; low-rank == dense == exact; m = 0 is the zero-mean score."""
+    W, s, lam, z, log_pdf, mask = _inputs()
+    m = torch.randn_like(z) * mask
+    factor = low_rank_correlation_factor(W, s, parametrization="covnorm", lam=lam)
+    dense = low_rank_correlation(W, s, test_mask=mask, parametrization="covnorm", lam=lam)
+    low = y_space_nll(factor, z, log_pdf, mask, mean=m)
+    ref = y_space_nll(dense, z, log_pdf, mask, mean=m)
+    torch.testing.assert_close(low["copula"], ref["copula"], rtol=1e-4, atol=1e-3)  # dense path adds Cholesky jitter
+    vals = []
+    for b in range(2):  # episode 2 is empty
+        n = int(mask[b].sum())
+        S, zb, rb = dense[b, :n, :n], z[b, :n], (z - m)[b, :n]
+        vals.append(0.5 * (torch.linalg.slogdet(S)[1] + rb @ torch.linalg.solve(S, rb) - zb @ zb) / n)
+    torch.testing.assert_close(low["copula"], torch.stack(vals).mean(), rtol=1e-6, atol=1e-6)
+    zero = y_space_nll(factor, z, log_pdf, mask, mean=torch.zeros_like(z))
+    torch.testing.assert_close(zero["copula"], y_space_nll(factor, z, log_pdf, mask)["copula"])

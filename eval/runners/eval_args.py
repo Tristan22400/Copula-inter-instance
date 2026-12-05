@@ -22,7 +22,7 @@ from eval.configs.constants import (
     GP_VAL_SELECT_MODES,
     N_CONTEXT,
 )
-from eval.runners.hydra_cli import check_choice, compose_spec
+from eval.runners.hydra_cli import check_choice, check_choices, compose_spec
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -180,8 +180,9 @@ class RealSpec:
 class AutoregressiveSpec:
     """The chain-rule row: the same marginal revealing test points one at a time (eval/baselines/autoregressive.py)."""
 
-    # Off by default: the chain costs N TabICL passes per episode and gives the same row for every
-    # copula checkpoint (it uses the marginal only). Turn it on for one run per marginal.
+    # Off by default: the chain costs N marginal passes per episode (batched across episodes for
+    # tabpfn35_fast / kumo_small) and gives the same row for every copula checkpoint (it uses the
+    # marginal only). Turn it on for one run per marginal.
     enabled: bool = False
     # "random": seeded per-episode permutation; "natural": grid order (a best case).
     order: str = "random"
@@ -236,6 +237,31 @@ class BaselineSpec:
     cache: str | None = "./baseline_cache.pt"
     # Refit every baseline (and rescore every episode) even when a cache entry matches.
     refresh: bool = False
+    # Read the cache above but never write to it (fits it lacks are kept in memory): for scoring
+    # against another task's cache without modifying it.
+    cache_readonly: bool = False
+    # Optional statistical baselines (eval/baselines/statistical.py STAT_METHODS), each cached in
+    # its own <cache>.extra-<method>.d beside the classical cache, which they never touch.
+    # "auto": the methods whose cache already exists there (saved fits only; nothing new is fitted).
+    extra: list[str] = field(default_factory=lambda: ["auto"])
+    # L-BFGS restarts per kernel family and iterations per restart of those fits.
+    # Base path of those per-method caches (<extra_cache>.extra-<method>.d); null: the cache above.
+    extra_cache: str | None = None
+    extra_restarts: int = 3
+    extra_max_iter: int = 200
+
+
+@dataclass
+class NeuralProcessSpec:
+    """Amortized neural-process baselines (copula_inter.neural_process), scored like the icl row.
+
+    ckpts: "<label>=<ckpt>" or "<ckpt>" tokens (a path or an NP_FAMILIES name[:step]); each
+    gives a row np_<label> in the TOTAL tables (and the z-space table for Gaussian-copula heads).
+    "auto" (the default): every registered NP of the run's domain (era5 or synthetic). Scores are
+    cached beside baselines.cache; with caching off "auto" adds nothing.
+    """
+
+    ckpts: list[str] = field(default_factory=lambda: ["auto"])
 
 
 @dataclass
@@ -340,6 +366,7 @@ class EvalSpec:
     marginal: MarginalSpec = field(default_factory=MarginalSpec)
     selection: SelectionSpec = field(default_factory=SelectionSpec)
     attainable: AttainableSpec = field(default_factory=AttainableSpec)
+    neural_process: NeuralProcessSpec = field(default_factory=NeuralProcessSpec)
     output: OutputSpec = field(default_factory=OutputSpec)
 
 
@@ -398,6 +425,11 @@ def validate_eval_spec(spec: EvalSpec) -> None:
     """Raise ValueError for an invalid or inconsistent specification."""
     check_choice("marginal.z_train_source", spec.marginal.z_train_source, EVAL_Z_TRAIN_SOURCES)
     check_choice("autoregressive.order", spec.autoregressive.order, AR_ORDERS)
+    from eval.baselines.statistical import STAT_METHODS
+
+    check_choices("baselines.extra", spec.baselines.extra, (*STAT_METHODS, "auto"))
+    if len(set(spec.baselines.extra)) != len(spec.baselines.extra):
+        raise ValueError(f"baselines.extra lists a method twice: {spec.baselines.extra}")
     check_choice("autoregressive.conditioning", spec.autoregressive.conditioning, AR_CONDITIONINGS)
     check_choice("baselines.gp_val_select", spec.baselines.gp_val_select, GP_VAL_SELECT_MODES)
     check_choice("baselines.device", spec.baselines.device, ("cpu", "cuda", "auto"))
@@ -424,13 +456,12 @@ def validate_eval_spec(spec: EvalSpec) -> None:
         raise ValueError("min_icl_coverage must lie in [0, 1]")
     if spec.min_icl_coverage and spec.marginal.z_train_source == "oracle":
         raise ValueError("min_icl_coverage requires a learned marginal")
-    # The autoregressive chain needs the TabICL marginal.
+    # The chain needs a marginal callable with a growing context (TabICL, TabPFN, Kumo).
     z_src = spec.marginal.z_train_source
     if spec.autoregressive.enabled and (z_src == "oracle" or not get_backend(z_src).autoregressive):
         raise ValueError(
-            "autoregressive.enabled requires marginal.z_train_source=tabicl: the chain needs "
-            "a marginal callable with a growing context. Re-run with "
-            "autoregressive.enabled=false for this marginal backend."
+            f"autoregressive.enabled needs a learned marginal (tabicl, tabpfn35_fast or kumo_small), "
+            f"not marginal.z_train_source={z_src}. Re-run with autoregressive.enabled=false."
         )
 
 

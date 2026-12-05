@@ -172,6 +172,7 @@ class CopulaJointModel(_JointBase):
                     torch.from_numpy(z_ctx).float().to(dev),
                     torch.from_numpy(x).to(dev),
                     int(p["query_batch"]),
+                    torch.from_numpy(self._y_ctx).float().to(dev),
                 )
             if dev.type == "cuda":
                 torch.cuda.synchronize()

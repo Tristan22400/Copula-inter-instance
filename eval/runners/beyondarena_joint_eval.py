@@ -465,6 +465,7 @@ def _score_split(
                 torch.from_numpy(z_need[cop_pos]).float().to(dev),
                 to(X_te[rows_used]),
                 spec.query_batch,
+                ym[cop_pos],
             )
         if dev.type == "cuda":
             torch.cuda.synchronize()
