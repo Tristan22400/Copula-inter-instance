@@ -81,7 +81,7 @@ def _score_variant(
     jitter = float(cfg.model.get("sigma_jitter", 1e-4))
     with torch.no_grad():
         out = model(batch)
-        Sigma = build_sigma(out, cfg, jitter=jitter, test_mask=batch["test_mask"])
+        Sigma = build_sigma(out, jitter=jitter, test_mask=batch["test_mask"])
         parts = y_space_nll(Sigma, batch["z_test"].float(), batch["log_pdf_test"].float(), batch["test_mask"])
 
     pearsons, maes = [], []

@@ -3,14 +3,15 @@
 The backbone (cfg.model.backbone: "tabicl") is built by
 copula/backbones.py with its quantile decoder replaced by nn.Identity, so it
 emits per-test-row features of size feature_dim. copula_head maps each row to
-(w_i in R^r, s_i), and the default "covnorm" parametrization builds
+(w_i in R^r, s_i), and the "covnorm" parametrization builds
 
     S = W W^T + diag(softplus(s))
     R = L^{-1/2} S L^{-1/2},               L = diag(diag(S))
     Sigma = G^{-1/2} (R + jitter I) G^{-1/2},  G = diag(diag(R + jitter I))
 
-The other parametrizations ("cossim", "tanhnorm", "sparse_covnorm") live in
-copula/correlation.py.
+This is the only correlation parametrization: cossim, tanhnorm and sparse_covnorm were
+removed on 2026-12-06 after a sweep (4 parametrizations x K in {1, 10, 50}) found them within
+noise of covnorm.
 
 With model.marginal_features the backbone also sees, as two extra input columns, the
 frozen marginal's predictive mean and log-spread at every row (marginal_feature_columns).
@@ -37,13 +38,10 @@ from copula_inter.copula import backbones as copula_backbones
 from copula_inter.copula.correlation import (
     GaussianCopulaMixture,
     LowRankCorrelationFactor,
-    cossim_correlation,
-    sparse_covnorm_correlation,
-    tanhnorm_correlation,
 )
 
-# Parametrizations whose copula_head emits W only (no s column).
-_NO_SCALAR_COLUMN = {"tanhnorm"}
+# The only correlation parametrization; checkpoints whose cfg names another one are rejected.
+CORRELATION_PARAMETRIZATION = "covnorm"
 
 # Floor on the marginal's quantile spread before its log (standardized-y units).
 _MIN_MARGINAL_SPREAD = 1e-3
@@ -127,117 +125,60 @@ def _renormalize_to_unit_diagonal(M: Tensor) -> Tensor:
     return M * inv_sqrt.unsqueeze(-1) * inv_sqrt.unsqueeze(-2)
 
 
-def _require_s(s: Optional[Tensor], parametrization: str) -> Tensor:
-    if s is None:
-        raise ValueError(f"parametrization={parametrization!r} requires `s`")
-    return s
-
-
 def low_rank_correlation(
     W: Tensor,
-    s: Optional[Tensor] = None,
+    s: Tensor,
     test_mask: Optional[Tensor] = None,
     jitter: float = 1e-4,
-    parametrization: str = "covnorm",
-    lam: Optional[Tensor] = None,
 ) -> Tensor:
     """Build per-batch correlation matrices Sigma from raw copula-head outputs.
 
     Args:
         W: (B, N, r) low-rank factor.
-        s: (B, N) per-row scalar: softplus(s) diagonal variance for
-            "covnorm"/"sparse_covnorm", a sigmoid gate for "cossim", unused for
-            "tanhnorm".
+        s: (B, N) per-row scalar; softplus(s) is the diagonal variance.
         test_mask: unused.
         jitter: added to the diagonal, then renormalized back to unit diagonal.
-        parametrization: "covnorm", "cossim", "tanhnorm" or "sparse_covnorm".
-        lam: (B,) or (1,) raw soft threshold, required for "sparse_covnorm".
 
     Returns:
         (B, N, N) symmetric positive-definite Sigma with unit diagonal.
     """
     B, N, _ = W.shape
     eye = torch.eye(N, device=W.device, dtype=W.dtype).expand(B, N, N)
-
-    if parametrization == "covnorm":
-        D = F.softplus(_require_s(s, parametrization))  # (B, N) > 0
-        S = torch.matmul(W, W.transpose(-1, -2))  # (B, N, N)
-        S = S + torch.diag_embed(D)
-        diag = S.diagonal(dim1=-2, dim2=-1).clamp_min(1e-12)
-        inv_sqrt = diag.rsqrt()
-        Sigma = S * inv_sqrt.unsqueeze(-1) * inv_sqrt.unsqueeze(-2)
-        return _renormalize_to_unit_diagonal(Sigma + jitter * eye)
-    elif parametrization == "cossim":
-        factor = cossim_correlation(W, _require_s(s, parametrization))
-    elif parametrization == "tanhnorm":
-        factor = tanhnorm_correlation(W)
-    elif parametrization == "sparse_covnorm":
-        if lam is None:
-            raise ValueError("parametrization='sparse_covnorm' requires `lam`")
-        factor = sparse_covnorm_correlation(W, _require_s(s, parametrization), lam)
-    else:
-        raise ValueError(f"unknown correlation parametrization: {parametrization!r}")
-
-    return _renormalize_to_unit_diagonal(factor.dense() + jitter * eye)
+    D = F.softplus(s)  # (B, N) > 0
+    S = torch.matmul(W, W.transpose(-1, -2))  # (B, N, N)
+    S = S + torch.diag_embed(D)
+    diag = S.diagonal(dim1=-2, dim2=-1).clamp_min(1e-12)
+    inv_sqrt = diag.rsqrt()
+    Sigma = S * inv_sqrt.unsqueeze(-1) * inv_sqrt.unsqueeze(-2)
+    return _renormalize_to_unit_diagonal(Sigma + jitter * eye)
 
 
-def low_rank_correlation_factor(
-    W: Tensor,
-    s: Optional[Tensor] = None,
-    jitter: float = 1e-4,
-    parametrization: str = "covnorm",
-    lam: Optional[Tensor] = None,
-) -> LowRankCorrelationFactor:
+def low_rank_correlation_factor(W: Tensor, s: Tensor, jitter: float = 1e-4) -> LowRankCorrelationFactor:
     """The same Sigma as low_rank_correlation, as a low-rank-plus-diagonal factor.
 
     With R = U U^T + diag(D) and G = ||U_i||^2 + D_i + jitter,
     Sigma = U' U'^T + diag(D') where U' = G^{-1/2} U and D' = (D + jitter) / G.
     The result's .dense() equals low_rank_correlation(...) up to rounding.
     """
-    if parametrization == "covnorm":
-        # Same diagonal as low_rank_correlation's covnorm branch (softplus(s), clamp 1e-12).
-        D_raw = F.softplus(_require_s(s, parametrization))
-        c = ((W * W).sum(-1) + D_raw).clamp_min(1e-12)
-        U = W * c.rsqrt().unsqueeze(-1)
-        D = D_raw / c
-    else:
-        if parametrization == "cossim":
-            factor = cossim_correlation(W, _require_s(s, parametrization))
-        elif parametrization == "tanhnorm":
-            factor = tanhnorm_correlation(W)
-        elif parametrization == "sparse_covnorm":
-            if lam is None:
-                raise ValueError("parametrization='sparse_covnorm' requires `lam`")
-            factor = sparse_covnorm_correlation(W, _require_s(s, parametrization), lam)
-        else:
-            raise ValueError(f"unknown correlation parametrization: {parametrization!r}")
-        U, D = factor.U, factor.D
-
-    D = D + jitter
+    # Same diagonal as low_rank_correlation (softplus(s), clamp 1e-12).
+    D_raw = F.softplus(s)
+    c = ((W * W).sum(-1) + D_raw).clamp_min(1e-12)
+    U = W * c.rsqrt().unsqueeze(-1)
+    D = D_raw / c + jitter
     gamma = ((U * U).sum(-1) + D).clamp_min(1e-12)
     return LowRankCorrelationFactor(U=U * gamma.rsqrt().unsqueeze(-1), D=D / gamma)
 
 
-def build_copula(
-    out: dict[str, Tensor],
-    jitter: float = 1e-4,
-    parametrization: str = "covnorm",
-) -> GaussianCopulaMixture:
+def build_copula(out: dict[str, Tensor], jitter: float = 1e-4) -> GaussianCopulaMixture:
     """Build normalized factors for likelihood and trajectory sampling."""
-    W, s, lam = out["W"], out.get("s"), out.get("lam")
+    W, s = out["W"], out["s"]
     logits = out.get("mixture_logits")
     if logits is None:
-        factor = low_rank_correlation_factor(W, s, jitter, parametrization, lam)
+        factor = low_rank_correlation_factor(W, s, jitter)
         return GaussianCopulaMixture(factor.U.unsqueeze(1), factor.D.unsqueeze(1), W.new_zeros((W.shape[0], 1)))
 
     b, k, n, rank = W.shape
-    factor = low_rank_correlation_factor(
-        W.flatten(0, 1),
-        None if s is None else s.flatten(0, 1),
-        jitter,
-        parametrization,
-        None if lam is None else lam.expand(b, k).reshape(-1),
-    )
+    factor = low_rank_correlation_factor(W.flatten(0, 1), s.flatten(0, 1), jitter)
     means = out.get("mixture_means")
     if means is not None:
         # A shift shared by all components leaves the copula unchanged; center it out.
@@ -245,24 +186,11 @@ def build_copula(
     return GaussianCopulaMixture(factor.U.reshape(b, k, n, rank), factor.D.reshape(b, k, n), logits, means)
 
 
-def build_sigma(
-    out: dict,
-    cfg: DictConfig,
-    jitter: float = 1e-4,
-    test_mask: Optional[Tensor] = None,
-) -> Tensor:
+def build_sigma(out: dict[str, Tensor], jitter: float = 1e-4, test_mask: Optional[Tensor] = None) -> Tensor:
     """Dense correlation summary from a CopulaTabICL forward pass."""
-    parametrization = cfg.model.get("correlation_parametrization", "covnorm")
     if "mixture_logits" in out:
-        return build_copula(out, jitter, parametrization).correlation_summary()
-    return low_rank_correlation(
-        out["W"],
-        out.get("s"),
-        test_mask=test_mask,
-        jitter=jitter,
-        parametrization=parametrization,
-        lam=out.get("lam"),
-    )
+        return build_copula(out, jitter).correlation_summary()
+    return low_rank_correlation(out["W"], out["s"], test_mask=test_mask, jitter=jitter)
 
 
 class ContextMixtureGate(nn.Module):
@@ -311,15 +239,13 @@ class CopulaTabICL(nn.Module):
     """Tabular ICL backbone without its quantile decoder, plus a copula head.
 
     feature_extractor maps a batch to (B, N_test, feature_dim) test-row features.
-    copula_head projects them to (W, s), or to W alone for "tanhnorm".
-    "sparse_covnorm" also learns one global soft threshold, sparse_lambda_raw.
+    copula_head projects them to (W, s).
     """
 
     def __init__(
         self,
         base: nn.Module,
         rank: int,
-        correlation_parametrization: str = "covnorm",
         backbone_name: str = "tabicl",
         num_components: int = 1,
         mixture_weights: str = "global",
@@ -357,12 +283,11 @@ class CopulaTabICL(nn.Module):
         self.backbone_name = backbone_name
         self.rank = rank
         self.feature_dim = in_features
-        self.correlation_parametrization = correlation_parametrization
 
-        # Copula head: r columns for W, plus one for s unless tanhnorm, plus a last column m
+        # Copula head: r columns for W, plus one for s, plus a last column m
         # (the per-query z-space mean) when predict_mean.
         self.predict_mean = predict_mean
-        head_out_dim = rank if correlation_parametrization in _NO_SCALAR_COLUMN else rank + 1
+        head_out_dim = rank + 1
         # Optional last column: the component mean mu_k at each query point.
         self.mean_column = head_out_dim
         head_out_dim += int(mixture_means) + int(predict_mean)
@@ -378,10 +303,6 @@ class CopulaTabICL(nn.Module):
                 self.context_gate = ContextMixtureGate(num_components)
             else:
                 self.global_logits = nn.Parameter(torch.zeros(num_components))
-
-        if correlation_parametrization == "sparse_covnorm":
-            # softplus(-6) ~= 0.0025 starts the threshold near-inactive; at 0 the relu has no gradient.
-            self.sparse_lambda_raw = nn.Parameter(torch.full((num_components,), -6.0))
 
     def set_marginal(self, marginal: Any) -> None:
         """Attach the frozen marginal whose summaries model.marginal_features feeds the backbone."""
@@ -412,8 +333,7 @@ class CopulaTabICL(nn.Module):
     def forward(self, batch: dict[str, Tensor], *, mixture_logits: Tensor | None = None) -> dict[str, Tensor]:
         """Keep the legacy K=1 outputs. For K>1 insert a component axis and add logits.
 
-        K=1 returns W: (B, N_max, r), plus s: (B, N_max) unless the parametrization is
-        "tanhnorm", plus lam for "sparse_covnorm", plus m: (B, N_max) when predict_mean
+        K=1 returns W: (B, N_max, r), s: (B, N_max), plus m: (B, N_max) when predict_mean
         (z_test ~ N(m, R)).
         """
         x_train = batch["x_train"]  # (B, P_max, d_x)
@@ -444,24 +364,27 @@ class CopulaTabICL(nn.Module):
         out = {"W": W}
         if mixture_logits is not None:
             out["mixture_logits"] = mixture_logits
-        if self.correlation_parametrization not in _NO_SCALAR_COLUMN:
-            out["s"] = head_out[..., self.rank]  # (B, N_max)
+        out["s"] = head_out[..., self.rank]  # (B, N_max)
         if self.mixture_means:
             out["mixture_means"] = head_out[..., self.mean_column]  # (B, K, N_max)
         if self.predict_mean:
             out["m"] = head_out[..., self.mean_column]  # (B, N_max)
-        if self.correlation_parametrization == "sparse_covnorm":
-            out["lam"] = self.sparse_lambda_raw
         return out
 
 
 def build_copula_transformer(cfg: DictConfig) -> CopulaTabICL:
     """Construct CopulaTabICL from cfg.
 
-    Reads cfg.model.{backbone, rank, correlation_parametrization,
-    unfreeze_backbone}, cfg.tabicl.{pretrained, ckpt, recompute, arch} and
-    cfg.lora.{enabled, rank, alpha, target, stages}.
+    Reads cfg.model.{backbone, rank, unfreeze_backbone}, cfg.tabicl.{pretrained, ckpt,
+    recompute, arch} and cfg.lora.{enabled, rank, alpha, target, stages}. A cfg (e.g. an old
+    checkpoint's) whose model.correlation_parametrization is not covnorm is rejected.
     """
+    parametrization = str(cfg.model.get("correlation_parametrization", CORRELATION_PARAMETRIZATION))
+    if parametrization != CORRELATION_PARAMETRIZATION:
+        raise ValueError(
+            f"model.correlation_parametrization={parametrization!r} was removed on 2026-12-06; "
+            f"only {CORRELATION_PARAMETRIZATION!r} is supported (git branch claude/param-sweep has the sweep)."
+        )
     backbone_name = str(cfg.model.get("backbone", "tabicl"))
     if backbone_name not in COPULA_BACKBONES:
         raise ValueError(f"Unknown cfg.model.backbone={backbone_name!r}; expected one of {list(COPULA_BACKBONES)}.")
@@ -470,7 +393,6 @@ def build_copula_transformer(cfg: DictConfig) -> CopulaTabICL:
     model = CopulaTabICL(
         base=base,
         rank=int(cfg.model.rank),
-        correlation_parametrization=str(cfg.model.get("correlation_parametrization", "covnorm")),
         backbone_name=backbone_name,
         num_components=int(cfg.model.get("num_components", 1)),
         mixture_weights=str(cfg.model.get("mixture_weights", "global")),
@@ -523,9 +445,7 @@ def predict_copula_chunks(model: CopulaTabICL, batch: dict[str, Tensor], query_b
     factors = []
     for x_query in batch["x_test"].split(query_batch, dim=1):
         out = model({**batch, "x_test": x_query}, mixture_logits=logits)
-        prediction = build_copula(
-            {key: value.float() for key, value in out.items()}, model.sigma_jitter, model.correlation_parametrization
-        )
+        prediction = build_copula({key: value.float() for key, value in out.items()}, model.sigma_jitter)
         factors.append(prediction)
     means = [part.M for part in factors]
     return GaussianCopulaMixture(

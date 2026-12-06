@@ -98,7 +98,7 @@ def main() -> None:
         for i, d in enumerate(vb["days"]):
             z_tr = torch.as_tensor(vb["z_train_per_day"][i], dtype=torch.float32, device=device).unsqueeze(0)
             out_v = model({"x_train": x_tr, "z_train": z_tr, "x_test": x_te})
-            Sigma = build_sigma(out_v, cfg, jitter=jitter)[0].float().cpu().numpy()
+            Sigma = build_sigma(out_v, jitter=jitter)[0].float().cpu().numpy()
             z = rng.standard_normal(vb["D"])
             di, ym, ys = vb["dists_per_day"][i], vb["y_mean_per_day"][i], vb["y_std_per_day"][i]
             m_gp = (

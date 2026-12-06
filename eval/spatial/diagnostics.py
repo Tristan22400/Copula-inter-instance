@@ -156,7 +156,7 @@ def _forward_correlation(
 
     with torch.no_grad():
         out = model(batch)
-        Sigma = build_copula(out, model.sigma_jitter, model.correlation_parametrization).correlation_summary()
+        Sigma = build_copula(out, model.sigma_jitter).correlation_summary()
     return Sigma[0].cpu().numpy()
 
 

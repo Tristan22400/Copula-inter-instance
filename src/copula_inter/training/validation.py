@@ -60,8 +60,8 @@ def _scoring_copula(
     out: dict[str, torch.Tensor], cfg: DictConfig, jitter: float
 ) -> torch.Tensor | GaussianCopulaMixture:
     if "mixture_logits" in out:
-        return build_copula(out, jitter, cfg.model.get("correlation_parametrization", "covnorm"))
-    return build_sigma(out, cfg, jitter)
+        return build_copula(out, jitter)
+    return build_sigma(out, jitter)
 
 
 def _sigma_diagnostics(
@@ -102,7 +102,7 @@ def _sigma_diagnostics(
         cop = 0.5 * (log_det + (z_c * S_inv_z).sum(-1) - (z_test**2).sum(-1)) / n_safe
         _extend_valid(acc.cop_per_task, cop, valid)
 
-    # W row norms and s means over valid test rows (no s for tanhnorm).
+    # W row norms and s means over valid test rows.
     mask_f = test_mask.float()
     w_norm = out["W"].float().norm(dim=-1)
     if mixture is not None:
@@ -201,11 +201,7 @@ def _score_val_batch(
 
     # A learned-marginal validation batch already carries its own PIT.
     if z_cache_b is None and an_b is None and cfg.get("data", {}).get("z_train_source", "analytic") != "analytic":
-        factors = (
-            mixture
-            if mixture is not None
-            else build_copula(out, jitter, cfg.model.get("correlation_parametrization", "covnorm"))
-        )
+        factors = mixture if mixture is not None else build_copula(out, jitter)
         mask = batch["test_mask"]
         count = mask.sum(-1)
         denom = count.clamp_min(1)

@@ -165,7 +165,7 @@ def test_attainable_rows_on_a_live_episode() -> None:
         device=device,
         head_rank=2,
         fit_kwargs={"icl_rank": 2},
-        icl_model=SimpleNamespace(correlation_parametrization="covnorm"),
+        icl_model=SimpleNamespace(),
     )
     n = ep["z_test"].shape[0]
     R_po = gp_analytical_posterior(ep)["R_post"].float()

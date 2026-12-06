@@ -43,7 +43,7 @@ def test_oom_unwinds_train_step_graph(monkeypatch: MonkeyPatch) -> None:
     }
     graph_ref = {}
 
-    def fake_copula(out: dict[str, torch.Tensor], _jitter: float, _parametrization: str) -> Any:
+    def fake_copula(out: dict[str, torch.Tensor], _jitter: float) -> Any:
         W = out["W"]
         graph_ref["tensor"] = weakref.ref(W)
         return W[..., :1] @ W[..., :1].transpose(-1, -2)

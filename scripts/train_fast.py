@@ -194,8 +194,7 @@ def main(cfg: DictConfig) -> None:
 
     mix_desc = f" mix_frac={float(tabicl_mix_weights[0]):.2f}" if tabicl_mix_weights is not None else ""
     print(
-        f"[train_fast] model={cfg.model.get('rank')}rank/"
-        f"{cfg.model.get('correlation_parametrization', 'covnorm')} "
+        f"[train_fast] model={cfg.model.get('rank')}rank "
         f"data=P[{cfg.data.P_min}..{cfg.data.P_max}] N[{cfg.data.N_min}..{cfg.data.N_max}] "
         f"z_train_source={z_train_source}{mix_desc} device={device}"
     )
@@ -298,7 +297,6 @@ def main(cfg: DictConfig) -> None:
     )
 
     jitter = float(cfg.model.get("sigma_jitter", 1e-4))
-    parametrization = str(cfg.model.get("correlation_parametrization", "covnorm"))
     nll_weight = float(t.get("nll_weight", 1.0))
 
     print(
@@ -338,7 +336,6 @@ def main(cfg: DictConfig) -> None:
             jitter=jitter,
             phase_start=lambda: None,
             phase_end=lambda name, s: None,
-            parametrization=parametrization,
         )
         step_ms = (time.perf_counter() - step_t0) * 1000.0
 
@@ -366,7 +363,6 @@ def main(cfg: DictConfig) -> None:
                         amp_dtype=amp_dtype,
                         nll_weight=nll_weight,
                         jitter=jitter,
-                        parametrization=parametrization,
                     )
                     totals.append(val_parts["total"].item())
                     copulas.append(val_parts["copula"].item())

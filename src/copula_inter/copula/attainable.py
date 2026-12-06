@@ -85,9 +85,7 @@ def pit_second_moment(cdf: Callable[[Tensor], Tensor], samples: Tensor, eps: flo
     return pit_moments(cdf, samples, eps, chunk)[1]
 
 
-def attainable_correlation(
-    M: Tensor, rank: int | None = None, max_iter: int = 500, parametrization: str = "covnorm"
-) -> Tensor:
+def attainable_correlation(M: Tensor, rank: int | None = None, max_iter: int = 500) -> Tensor:
     """R_dagger = argmin over correlation matrices R of log det R + tr(R^-1 M) (float64).
 
     rank=None: every correlation matrix, R = normalize(B B') with a full (N, N) B.
@@ -95,8 +93,6 @@ def attainable_correlation(
     (covnorm: normalize(W W' + diag(softplus(s))), plus the head's jitter).
     Initialized at normalize(M) (its top-r eigenpairs for a rank r) and refined by L-BFGS.
     """
-    if parametrization != "covnorm":
-        raise ValueError(f"attainable_correlation supports parametrization='covnorm', not {parametrization!r}")
     M64 = M.double()
     N = M64.shape[0]
     eye = torch.eye(N, dtype=torch.float64, device=M64.device)
@@ -123,7 +119,7 @@ def attainable_correlation(
         params = [W, s]
 
         def corr() -> Tensor:
-            return low_rank_correlation(W.unsqueeze(0), s.unsqueeze(0), parametrization=parametrization)[0]
+            return low_rank_correlation(W.unsqueeze(0), s.unsqueeze(0))[0]
 
     opt = torch.optim.LBFGS(params, lr=1.0, max_iter=max_iter, line_search_fn="strong_wolfe")
 

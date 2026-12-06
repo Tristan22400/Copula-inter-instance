@@ -51,7 +51,7 @@ def fit_rank_ceiling(
     trace_R = R_post.diagonal(dim1=-2, dim2=-1).sum(-1)  # (B,) -- constant w.r.t. W/s
 
     def _loss(W_: torch.Tensor, s_: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        Sigma = low_rank_correlation(W_, s_, jitter=jitter, parametrization="covnorm")
+        Sigma = low_rank_correlation(W_, s_, jitter=jitter)
         L = _safe_cholesky(Sigma)
         logdet = 2.0 * L.diagonal(dim1=-2, dim2=-1).clamp_min(1e-12).log().sum(-1)
         # Sigma^{-1} R_post via two triangular solves.

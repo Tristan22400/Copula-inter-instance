@@ -183,16 +183,16 @@ def _losses(m: SimpleNamespace, out: dict[str, torch.Tensor]) -> None:
     # Woodbury cancellation leaves ~0.1-0.2 nats of CPU-dependent rounding error, so score in float64.
     out["loss.copula_nll"] = L.copula_nll(W_tilde.double(), z.double(), mask)
 
-    for par in ("covnorm", "cossim", "tanhnorm", "sparse_covnorm"):
-        lam = torch.tensor([0.1]) if par == "sparse_covnorm" else None
-        s_par = None if par == "tanhnorm" else s
-        R = mdl.low_rank_correlation(W, s_par, parametrization=par, lam=lam)
-        out[f"corr.{par}.dense"] = R
-        out[f"loss.oracle_copula_nll.{par}"] = L.oracle_copula_nll(R, z, mask)
-        _flatten(f"loss.y_space_nll.dense.{par}", L.y_space_nll(R, z, log_pdf, mask), out)
-        fac = mdl.low_rank_correlation_factor(W, s_par, parametrization=par, lam=lam)
-        _flatten(f"corr.{par}.factor", fac, out)
-        _flatten(f"loss.y_space_nll.factor.{par}", L.y_space_nll(fac, z, log_pdf, mask), out)
+    # covnorm is the only correlation parametrization left (the golden also holds keys for the
+    # cossim/tanhnorm/sparse_covnorm builders removed on 2026-12-06; the test ignores them).
+    par = "covnorm"
+    R = mdl.low_rank_correlation(W, s)
+    out[f"corr.{par}.dense"] = R
+    out[f"loss.oracle_copula_nll.{par}"] = L.oracle_copula_nll(R, z, mask)
+    _flatten(f"loss.y_space_nll.dense.{par}", L.y_space_nll(R, z, log_pdf, mask), out)
+    fac = mdl.low_rank_correlation_factor(W, s)
+    _flatten(f"corr.{par}.factor", fac, out)
+    _flatten(f"loss.y_space_nll.factor.{par}", L.y_space_nll(fac, z, log_pdf, mask), out)
 
     A = torch.randn(B, N, N)
     Sigma_star = A @ A.mT / N + 0.5 * torch.eye(N)

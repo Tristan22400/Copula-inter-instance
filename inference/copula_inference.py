@@ -210,11 +210,7 @@ def get_test_copula(
     if Y_train is not None:
         batch["y_train"] = torch.as_tensor(np.asarray(Y_train), dtype=dtype, device=device).unsqueeze(0)
     out = copula_model(batch)
-    return build_copula(
-        out,
-        getattr(copula_model, "sigma_jitter", 1e-4),
-        getattr(copula_model, "correlation_parametrization", "covnorm"),
-    )
+    return build_copula(out, getattr(copula_model, "sigma_jitter", 1e-4))
 
 
 def get_test_correlation(

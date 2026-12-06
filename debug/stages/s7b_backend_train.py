@@ -126,7 +126,7 @@ def _train_one_backend(
             k_folds=k_folds,
         )
         out = model(batch)
-        Sigma = build_sigma(out, dcfg.cfg, jitter=jitter, test_mask=batch["test_mask"])
+        Sigma = build_sigma(out, jitter=jitter, test_mask=batch["test_mask"])
         parts = y_space_nll(Sigma, batch["z_test"].float(), batch["log_pdf_test"].float(), batch["test_mask"])
         loss = parts["total"]
 
@@ -139,7 +139,7 @@ def _train_one_backend(
             model.eval()
             with torch.no_grad():
                 out_e = model(eval_batch)
-                Sigma_e = build_sigma(out_e, dcfg.cfg, jitter=jitter, test_mask=eval_batch["test_mask"])
+                Sigma_e = build_sigma(out_e, jitter=jitter, test_mask=eval_batch["test_mask"])
                 eval_parts = y_space_nll(
                     Sigma_e,
                     eval_batch["z_test"].float(),

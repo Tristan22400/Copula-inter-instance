@@ -435,11 +435,11 @@ def _era5_viz_fig(
         y_train_v = torch.as_tensor(vb["context_values_per_day"][i], dtype=torch.float32, device=device).unsqueeze(0)
         out_v = model({"x_train": x_train_v, "z_train": z_train_v, "x_test": x_test_v, "y_train": y_train_v})
         if "mixture_logits" in out_v:
-            mixture = build_copula(out_v, jitter, cfg.model.get("correlation_parametrization", "covnorm"))
+            mixture = build_copula(out_v, jitter)
             k = int(rng_v.choice(mixture.U.shape[1], p=mixture.logits[0].double().softmax(-1).cpu().numpy()))
             Sigma_v = mixture.component(k).dense()[0].float().cpu().numpy()
         else:
-            Sigma_v = build_sigma(out_v, cfg, jitter=jitter)[0].float().cpu().numpy()
+            Sigma_v = build_sigma(out_v, jitter=jitter)[0].float().cpu().numpy()
         z_shared = rng_v.standard_normal(vb["D"])
         dist_i, y_mean_i, y_std_i = vb["dists_per_day"][i], vb["y_mean_per_day"][i], vb["y_std_per_day"][i]
         pred_field = _era5_viz_field(Sigma_v, dist_i, y_mean_i, y_std_i, z_shared, device)
@@ -533,12 +533,12 @@ def _era5_z_samples_fig(
     y_train_v = torch.as_tensor(vb["context_values_per_day"][0], dtype=torch.float32, device=device).unsqueeze(0)
     out_v = model({"x_train": x_train_v, "z_train": z_train_v, "x_test": x_test_v, "y_train": y_train_v})
     if "mixture_logits" in out_v:
-        mixture = build_copula(out_v, jitter, cfg.model.get("correlation_parametrization", "covnorm"))
+        mixture = build_copula(out_v, jitter)
         weights = mixture.logits[0].double().softmax(-1).cpu().numpy()
         cholesky = [safe_cholesky(mixture.component(k).dense()[0].cpu().numpy()) for k in range(len(weights))]
     else:
         weights = None
-        Sigma_v = build_sigma(out_v, cfg, jitter=jitter)[0].float().cpu().numpy()
+        Sigma_v = build_sigma(out_v, jitter=jitter)[0].float().cpu().numpy()
         cholesky = [safe_cholesky(Sigma_v)]
     L_indep = np.eye(vb["D"])
     L_gp = safe_cholesky(_era5_viz_gp_correlation(gp0))

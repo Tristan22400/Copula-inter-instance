@@ -20,7 +20,7 @@ def test_rank_ceiling_recovers_exact_low_rank_target() -> None:
     N, r = 24, 2
     W_true = torch.randn(1, N, r) * 0.8
     s_true = torch.randn(1, N) * 0.3
-    R_true = low_rank_correlation(W_true, s_true, jitter=1e-4, parametrization="covnorm")
+    R_true = low_rank_correlation(W_true, s_true, jitter=1e-4)
 
     per_ep, _ = fit_rank_ceiling(R_true, r, steps=800, lr=0.05, jitter=1e-4, device="cpu")
     assert per_ep.item() < 0.02, (
@@ -37,7 +37,7 @@ def test_rank_ceiling_monotone_in_rank() -> None:
     N = 32
     W_true = torch.randn(1, N, 6) * 0.6
     s_true = torch.randn(1, N) * 0.3
-    R_true = low_rank_correlation(W_true, s_true, jitter=1e-4, parametrization="covnorm")
+    R_true = low_rank_correlation(W_true, s_true, jitter=1e-4)
 
     loss_r2, _ = fit_rank_ceiling(R_true, 2, steps=400, lr=0.05, device="cpu")
     loss_r16, _ = fit_rank_ceiling(R_true, 16, steps=400, lr=0.05, device="cpu")

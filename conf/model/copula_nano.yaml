@@ -29,11 +29,6 @@ model:
   rank: 128                  # same head rank as copula_prod; backbone is smaller
   sigma_jitter: 1.0e-4
   unfreeze_backbone: true
-  # Which src/copula_inter/copula/correlation.py builder turns the copula head's raw
-  # output into a valid low-rank correlation matrix: covnorm (default,
-  # matches the original hard-coded implementation) | cossim | tanhnorm |
-  # sparse_covnorm. Override from CLI, e.g. model.correlation_parametrization=cossim.
-  correlation_parametrization: covnorm
 
 training:
   # training.live_generation's live_tabicl_num_workers auto-sizing (see

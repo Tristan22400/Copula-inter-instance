@@ -146,21 +146,9 @@ def _eval_icl_episode(
         }
         with torch.no_grad():
             out = icl_model(batch)
-            parametrization = getattr(icl_model, "correlation_parametrization", "covnorm")
-            mixture = (
-                build_copula(out, getattr(icl_model, "sigma_jitter", 1e-4), parametrization)
-                if "mixture_logits" in out
-                else None
-            )
+            mixture = build_copula(out, getattr(icl_model, "sigma_jitter", 1e-4)) if "mixture_logits" in out else None
             Sigma_icl = (
-                mixture.correlation_summary()
-                if mixture is not None
-                else low_rank_correlation(
-                    out["W"],
-                    out.get("s"),
-                    parametrization=parametrization,
-                    lam=out.get("lam"),
-                )
+                mixture.correlation_summary() if mixture is not None else low_rank_correlation(out["W"], out["s"])
             )  # (1, N, N)
         R_icl = Sigma_icl[0, :N, :N]
         test_mask = torch.ones(1, N, dtype=torch.bool, device=device)
@@ -665,7 +653,6 @@ def _attainable_rows(
         log_joint = torch.distributions.MultivariateNormal(mu, covariance_matrix=Sigma).log_prob(y_draws)
 
     head_rank = int(ctx.head_rank)
-    parametrization = getattr(ctx.icl_model, "correlation_parametrization", "covnorm")
     R_full = attainable_correlation(M, None, max_iter=att.max_iter)
     C_true = M - torch.outer(m_true, m_true)
     R_centered = attainable_correlation(C_true, None, max_iter=att.max_iter)
@@ -677,10 +664,10 @@ def _attainable_rows(
         "attainable_centered": expected_copula_nll(R_centered, M),
         "corr_z": expected_copula_nll(_corr_of(C_true), M),
     }
-    ranks = sorted({head_rank, *att.ranks}) if parametrization == "covnorm" else []
+    ranks = sorted({head_rank, *att.ranks})
     R_head = None
     for r in ranks:
-        R_r = attainable_correlation(M, r, max_iter=att.max_iter, parametrization=parametrization)
+        R_r = attainable_correlation(M, r, max_iter=att.max_iter)
         efficiency[f"attainable_r{r}"] = expected_copula_nll(R_r, M)
         if r == head_rank:
             R_head = R_r
@@ -712,7 +699,7 @@ def _attainable_rows(
         efficiency["bayes_corr_z"] = expected_copula_nll(_corr_of(C_bayes), M)
         efficiency["bayes_bias_cos"] = float(m_bayes @ m_true / (m_bayes.norm() * m_true.norm()).clamp_min(1e-12))
         for r in ranks:
-            R_r = attainable_correlation(M_bayes, r, max_iter=att.max_iter, parametrization=parametrization)
+            R_r = attainable_correlation(M_bayes, r, max_iter=att.max_iter)
             efficiency[f"bayes_attainable_r{r}"] = expected_copula_nll(R_r, M)
 
     z = marginal_pit["z_test"].to(device).unsqueeze(0)

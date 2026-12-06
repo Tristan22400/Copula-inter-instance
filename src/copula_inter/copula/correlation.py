@@ -1,6 +1,6 @@
-"""Low-rank correlation parametrizations.
+"""Low-rank correlation factor (covnorm) and the Gaussian-copula mixture.
 
-Each builder maps unconstrained outputs to R = U U^T + diag(D) with D > 0
+covnorm_correlation maps unconstrained outputs to R = U U^T + diag(D) with D > 0
 (strictly positive definite) and returns a LowRankCorrelationFactor, which
 provides dense(), log_det() and solve()/quad_form() in O(d r^2), and a dense
 inverse().
@@ -268,66 +268,4 @@ def covnorm_correlation(W: Tensor, v: Tensor, eps: float = _EPS) -> LowRankCorre
 
     U = W * S.unsqueeze(-1)  # S W  (row-scaling, since S is diagonal)
     D = S * S * D_diag  # S^2 * D_diag  (diagonal-diagonal product commutes)
-    return LowRankCorrelationFactor(U=U, D=D)
-
-
-def cossim_correlation(V: Tensor, g: Tensor, eps: float = _EPS) -> LowRankCorrelationFactor:
-    """CosSim: unit-sphere row directions, scaled by a sigmoid gate.
-
-    V: (B, d, r) unconstrained.
-    g: (B, d)    unconstrained gate; s_i = sigmoid(g_i) * sqrt(1 - eps).
-
-    U_i = s_i * V_i / (||V_i|| + eps)
-    D_ii = 1 - s_i^2   (analytic; strictly positive since s_i < sqrt(1-eps))
-    """
-    V_norm = V.norm(dim=-1, keepdim=True)  # (B, d, 1)
-    V_hat = V / (V_norm + eps)  # (B, d, r), unit rows (up to eps)
-
-    s = torch.sigmoid(g) * (1.0 - eps) ** 0.5  # (B, d), strictly < 1
-    U = V_hat * s.unsqueeze(-1)
-    D = 1.0 - s * s  # (B, d), strictly > 0
-    return LowRankCorrelationFactor(U=U, D=D)
-
-
-def tanhnorm_correlation(W: Tensor, eps: float = _EPS) -> LowRankCorrelationFactor:
-    """TanhNorm: clamp each row's magnitude through tanh, keep its direction.
-
-    W: (B, d, r) unconstrained.
-
-    n_i = ||W_i||
-    U_i = (tanh(n_i) * sqrt(1 - eps)) * W_i / (n_i + eps)
-    D_ii = 1 - ||U_i||^2   (analytic; strictly positive since ||U_i|| < 1)
-    """
-    n = W.norm(dim=-1, keepdim=True)  # (B, d, 1)
-    scale = torch.tanh(n) * (1.0 - eps) ** 0.5  # (B, d, 1), in [0, sqrt(1-eps))
-    U = scale * W / (n + eps)  # (B, d, r)
-    D = 1.0 - (U * U).sum(-1)  # (B, d), strictly > 0
-    return LowRankCorrelationFactor(U=U, D=D)
-
-
-def sparse_covnorm_correlation(W: Tensor, v: Tensor, lam_raw: Tensor, eps: float = _EPS) -> LowRankCorrelationFactor:
-    """SparseCovNorm: CovNorm with a soft-thresholded (sparsified) W.
-
-    W: (B, d, r) unconstrained.
-    v: (B, d)    unconstrained diagonal-variance logits.
-    lam_raw: (B,) or (1,) unconstrained threshold; softplus(lam_raw) >= 0
-             is broadcast against W before soft-thresholding.
-
-    W_tilde = sign(W) * relu(|W| - softplus(lam_raw))
-    D_diag  = softplus(v) + eps
-    C = W_tilde W_tilde^T + diag(D_diag)
-    S = diag(C)^{-1/2}  =>  U = S W_tilde,  D = S^2 * D_diag
-    """
-    lam = F.softplus(lam_raw)  # (B,) or (1,), >= 0
-    while lam.dim() < W.dim() - 1:
-        lam = lam.unsqueeze(-1)
-    lam = lam.unsqueeze(-1)  # broadcastable against (B, d, r)
-    W_tilde = torch.sign(W) * F.relu(W.abs() - lam)
-
-    D_diag = F.softplus(v) + eps
-    C_diag = (W_tilde * W_tilde).sum(-1) + D_diag
-    S = C_diag.clamp_min(eps).rsqrt()
-
-    U = W_tilde * S.unsqueeze(-1)
-    D = S * S * D_diag
     return LowRankCorrelationFactor(U=U, D=D)

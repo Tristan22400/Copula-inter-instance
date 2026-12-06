@@ -448,7 +448,6 @@ def main(cfg: DictConfig) -> None:
     model, optimizer, scheduler, scaler = bundle.model, bundle.optimizer, bundle.scheduler, bundle.scaler
 
     jitter = float(cfg.model.get("sigma_jitter", 1e-4))
-    parametrization = str(cfg.model.get("correlation_parametrization", "covnorm"))
     nll_weight = float(t.get("nll_weight", 1.0))
     adaptive_mix = bool(cfg.data.get("z_train_tabicl_mix_adaptive", False))
 
@@ -509,7 +508,6 @@ def main(cfg: DictConfig) -> None:
                 jitter=jitter,
                 phase_start=timer.start,
                 phase_end=timer.end,
-                parametrization=parametrization,
             )
             # At log steps, count this step's FLOPs with FlopCounterMode in a separate
             # throwaway forward+backward (grads discarded) for MFU.
@@ -523,7 +521,6 @@ def main(cfg: DictConfig) -> None:
                         amp_dtype=bundle.amp_dtype,
                         nll_weight=nll_weight,
                         jitter=jitter,
-                        parametrization=parametrization,
                     )
                 except torch.cuda.OutOfMemoryError:
                     # OOM during the FLOP measurement only: skip the count, keep the step.

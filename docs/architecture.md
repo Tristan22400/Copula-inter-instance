@@ -114,7 +114,7 @@ Subpackages:
 - **`copula/`** is the copula model.
   - `model.py`: `CopulaTabICL`, `build_sigma`.
   - `backbones.py`: build the trunk and strip its decoder.
-  - `correlation.py`: low-rank correlation parametrizations.
+  - `correlation.py`: the low-rank covnorm correlation factor and the Gaussian-copula mixture.
   - `loss.py`: copula, marginal and Y-space NLLs and metrics.
 - **`baselines/`** holds classical references that training validation also needs.
   - `gp_mle.py`: MAP-fitted gpytorch GP.

@@ -36,7 +36,16 @@ def current() -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
     return compute(load_modules("branch", REPO))
 
 
+# Correlation parametrizations removed on 2026-12-06: their golden keys have no current value.
+_REMOVED_PARAMETRIZATIONS = (".cossim", ".tanhnorm", ".sparse_covnorm")
+
+
 def _mismatches(expected: dict[str, torch.Tensor], actual: dict[str, torch.Tensor]) -> list[str]:
+    expected = {
+        k: v
+        for k, v in expected.items()
+        if not any(p in k and k.startswith(("corr.", "loss.")) for p in _REMOVED_PARAMETRIZATIONS)
+    }
     bad = [f"{k}: missing" for k in sorted(set(expected) - set(actual))]
     bad += [f"{k}: not in golden (regenerate?)" for k in sorted(set(actual) - set(expected))]
     for k in sorted(set(expected) & set(actual)):

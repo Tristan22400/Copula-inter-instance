@@ -281,11 +281,7 @@ def _copula_factor(
     from copula_inter.copula.model import build_copula
 
     out = cop({"x_train": x_tr, "x_test": x_te, "z_train": z_tr.float(), "y_train": y_tr.float()})
-    return build_copula(
-        {key: value.float() for key, value in out.items()},
-        jitter=cop.sigma_jitter,
-        parametrization=cop.correlation_parametrization,
-    )
+    return build_copula({key: value.float() for key, value in out.items()}, jitter=cop.sigma_jitter)
 
 
 def _ar_log_pdf(

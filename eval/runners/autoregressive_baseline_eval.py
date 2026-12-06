@@ -71,7 +71,7 @@ def _one_sample_pair(
             out = icl_model(
                 {"x_train": X_train[None], "z_train": z_train[None], "x_test": X_test[None], "y_train": y_train[None]}
             )
-        prediction = build_copula(out, icl_model.sigma_jitter, icl_model.correlation_parametrization)
+        prediction = build_copula(out, icl_model.sigma_jitter)
         gen = torch.Generator(device=prediction.U.device).manual_seed(seed)
         z_copula = prediction.sample(1, gen)[0, 0]
     else:

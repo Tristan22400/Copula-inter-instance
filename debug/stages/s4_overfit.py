@@ -90,13 +90,6 @@ def parse_args() -> argparse.Namespace:
         help="conf/model/<name>.yaml preset to load (default: copula_prod)",
     )
     p.add_argument(
-        "--parametrization",
-        default=None,
-        help="Override cfg.model.correlation_parametrization (default: whatever "
-        "the --model preset sets, normally 'covnorm'). One of covnorm, cossim, "
-        "tanhnorm, sparse_covnorm — see src/copula_inter/copula/correlation.py.",
-    )
-    p.add_argument(
         "--target",
         choices=["prior", "posterior"],
         default="prior",
@@ -209,8 +202,6 @@ def main() -> None:
     cfg = merge_configs(base_cfg, model_cfg, OmegaConf.create({"data": data_cfg}))
     if args.freeze_backbone:
         cfg.model.unfreeze_backbone = False
-    if args.parametrization is not None:
-        cfg.model.correlation_parametrization = args.parametrization
 
     if args.z_source == "tabicl" and args.target != "posterior":
         raise SystemExit("--z-source tabicl requires --target posterior.")
@@ -331,7 +322,7 @@ def main() -> None:
             batch = {k: v.to(device) for k, v in batch.items()}
 
             out = model(batch)
-            Sigma = build_sigma(out, cfg, jitter=jitter, test_mask=batch["test_mask"])
+            Sigma = build_sigma(out, jitter=jitter, test_mask=batch["test_mask"])
             parts = y_space_nll(
                 Sigma,
                 batch["z_test"].float(),
@@ -351,7 +342,7 @@ def main() -> None:
                     eval_batch = collate_fn([realizations[0]])
                     eval_batch = {k: v.to(device) for k, v in eval_batch.items()}
                     out_eval = model(eval_batch)
-                    Sigma_eval = build_sigma(out_eval, cfg, jitter=jitter, test_mask=eval_batch["test_mask"])
+                    Sigma_eval = build_sigma(out_eval, jitter=jitter, test_mask=eval_batch["test_mask"])
                     R_hat = Sigma_eval[0, :n_test, :n_test]
                     frob = (R_hat - R_star).norm().item()
                     frob_per_n2 = frob / (n_test**2)
@@ -367,7 +358,7 @@ def main() -> None:
         eval_batch = collate_fn([realizations[0]])
         eval_batch = {k: v.to(device) for k, v in eval_batch.items()}
         out_final = model(eval_batch)
-        Sigma_final = build_sigma(out_final, cfg, jitter=jitter, test_mask=eval_batch["test_mask"])
+        Sigma_final = build_sigma(out_final, jitter=jitter, test_mask=eval_batch["test_mask"])
         R_hat_final = Sigma_final[0, :n_test, :n_test]
 
     show = min(n_test, 5)

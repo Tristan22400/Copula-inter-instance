@@ -34,7 +34,6 @@ def _forward_and_loss(
     amp_dtype: torch.dtype,
     nll_weight: float,
     jitter: float,
-    parametrization: str = "covnorm",
     phase_start: Callable[[], Any] = lambda: None,
     phase_end: Callable[[str, Any], None] = lambda name, start: None,
 ) -> tuple[dict[str, torch.Tensor], GaussianCopulaMixture, dict[str, torch.Tensor], torch.Tensor]:
@@ -49,7 +48,7 @@ def _forward_and_loss(
 
     # Loss in float32 — Cholesky / log-det want full precision.
     ev_loss0 = phase_start()
-    Sigma = build_copula({key: value.float() for key, value in out.items()}, jitter, parametrization)
+    Sigma = build_copula({key: value.float() for key, value in out.items()}, jitter)
     parts = y_space_nll(
         Sigma,
         batch["z_test"].float(),
@@ -72,7 +71,6 @@ def _measure_step_flops(
     amp_dtype: torch.dtype,
     nll_weight: float,
     jitter: float,
-    parametrization: str = "covnorm",
 ) -> float:
     """FLOPs of one forward+backward under FlopCounterMode, without an optimizer step (for MFU)."""
     with FlopCounterMode(display=False) as flop_ctr:
@@ -84,7 +82,6 @@ def _measure_step_flops(
             amp_dtype=amp_dtype,
             nll_weight=nll_weight,
             jitter=jitter,
-            parametrization=parametrization,
         )
         loss.backward()
     model.zero_grad(set_to_none=True)
@@ -107,7 +104,6 @@ def _run_train_step(
     jitter: float,
     phase_start: Callable[[], Any],
     phase_end: Callable[[str, Any], None],
-    parametrization: str = "covnorm",
 ) -> tuple[
     dict[str, torch.Tensor],
     GaussianCopulaMixture,
@@ -126,7 +122,6 @@ def _run_train_step(
         jitter=jitter,
         phase_start=phase_start,
         phase_end=phase_end,
-        parametrization=parametrization,
     )
 
     ev_bwd0 = phase_start()

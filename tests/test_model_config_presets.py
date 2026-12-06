@@ -14,6 +14,7 @@ import hydra
 import pytest
 import torch
 from conftest import make_batch
+from omegaconf import open_dict
 
 from copula_inter.copula.model import build_copula_transformer, build_sigma, low_rank_correlation
 from copula_inter.marginal.pit import resolve_pit_ckpt as _resolve_pit_ckpt
@@ -36,7 +37,6 @@ def test_copula_prod_resolves_pretrained_backbone() -> None:
     assert cfg.tabicl.pretrained is True
     assert cfg.tabicl.ckpt  # non-empty HF checkpoint name; not downloaded here
     assert cfg.tabicl.pit_k_folds == 10
-    assert cfg.model.correlation_parametrization == "covnorm"
     # No pit_ckpt: resolve_pit_ckpt uses tabicl.ckpt.
     assert _resolve_pit_ckpt(cfg) == cfg.tabicl.ckpt
 
@@ -52,7 +52,6 @@ def test_copula_nano_resolves_scratch_backbone() -> None:
     # The scratch backbone still has a PIT marginal via pit_ckpt.
     assert cfg.tabicl.pit_ckpt
     assert _resolve_pit_ckpt(cfg) == cfg.tabicl.pit_ckpt
-    assert cfg.model.correlation_parametrization == "covnorm"
 
 
 def test_copula_nano_builds_and_runs_forward() -> None:
@@ -97,11 +96,9 @@ def test_copula_head_accepts_half_precision_backbone_features() -> None:
     assert torch.isfinite(out["W"]).all()
 
 
-@pytest.mark.parametrize("parametrization", ["covnorm", "cossim", "tanhnorm", "sparse_covnorm"])
-def test_copula_nano_builds_and_runs_forward_per_parametrization(parametrization: str) -> None:
-    """copula_nano builds and runs for every correlation_parametrization."""
+def test_copula_nano_builds_and_runs_covnorm_head() -> None:
+    """copula_nano's head emits (W, s) and builds a unit-diagonal PSD Sigma."""
     cfg = _compose("copula_nano")
-    cfg.model.correlation_parametrization = parametrization
     torch.manual_seed(0)
     model = build_copula_transformer(cfg)
     model.train()
@@ -112,17 +109,21 @@ def test_copula_nano_builds_and_runs_forward_per_parametrization(parametrization
 
     rank = cfg.model.rank
     assert out["W"].shape == (2, 5, rank)
-    if parametrization == "tanhnorm":
-        assert "s" not in out
-    else:
-        assert out["s"].shape == (2, 5)
-    if parametrization == "sparse_covnorm":
-        assert out["lam"].shape == (1,)
+    assert out["s"].shape == (2, 5)
 
     with torch.no_grad():
-        Sigma = build_sigma(out, cfg, test_mask=batch["test_mask"])
+        Sigma = build_sigma(out, test_mask=batch["test_mask"])
     diag = Sigma.diagonal(dim1=-2, dim2=-1)
     assert torch.allclose(diag, torch.ones_like(diag), atol=1e-3), f"Diagonal not 1: {diag}"
     for b in range(Sigma.shape[0]):
         eigvals = torch.linalg.eigvalsh(Sigma[b])
         assert (eigvals >= -1e-4).all(), f"Batch {b}: negative eigenvalues: {eigvals[eigvals < 0]}"
+
+
+def test_removed_correlation_parametrization_is_rejected() -> None:
+    """A cfg (e.g. an old checkpoint's) naming a removed parametrization fails loudly."""
+    cfg = _compose("copula_nano")
+    with open_dict(cfg):
+        cfg.model.correlation_parametrization = "cossim"
+    with pytest.raises(ValueError, match="was removed"):
+        build_copula_transformer(cfg)

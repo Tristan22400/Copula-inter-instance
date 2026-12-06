@@ -143,9 +143,9 @@ def score_cell(
             batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in collate_fn(group).items()}
             prediction = model(batch)
             Sigma = (
-                build_copula(prediction, jitter, cfg.model.get("correlation_parametrization", "covnorm"))
+                build_copula(prediction, jitter)
                 if "mixture_logits" in prediction
-                else build_sigma(prediction, cfg, jitter=jitter, test_mask=batch["test_mask"])
+                else build_sigma(prediction, jitter=jitter, test_mask=batch["test_mask"])
             )
             for b, (position, ep) in enumerate(entries):
                 episode = slice(b, b + 1)

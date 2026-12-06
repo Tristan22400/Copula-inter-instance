@@ -22,7 +22,6 @@ if TYPE_CHECKING:
 
 _TESTS = os.path.dirname(os.path.abspath(__file__))
 
-from copula_inter.config_path import merge_configs
 from copula_inter.copula.loss import y_space_nll
 from copula_inter.copula.model import build_copula_transformer, build_sigma
 from copula_inter.era5.probe import build_era5_probe
@@ -291,16 +290,12 @@ def test_era5_fit_scoring_with_tiny_model(small_model_cfg: DictConfig, tabicl_fa
     model = build_copula_transformer(small_model_cfg)
     # No model.eval(), as in validate().
 
-    cfg = merge_configs(
-        small_model_cfg,
-        OmegaConf.create({"model": {"sigma_jitter": 1e-4}}),
-    )
     era5_val_batches = _build_era5_val_batches(_tiny_era5_cfg(seed=321), tabicl_fake, "cpu")
     probe = era5_val_batches[_TINY_REGION]
 
     with torch.no_grad():
         out = model(probe["batch"])
-    Sigma = build_sigma(out, cfg, jitter=1e-4, test_mask=probe["batch"]["test_mask"])
+    Sigma = build_sigma(out, jitter=1e-4, test_mask=probe["batch"]["test_mask"])
 
     D = _TINY_GRID * _TINY_GRID
     assert Sigma.shape == (_TINY_DAYS_PROBE, D, D)
