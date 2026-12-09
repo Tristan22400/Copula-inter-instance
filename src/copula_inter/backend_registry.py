@@ -39,6 +39,7 @@ BACKENDS = {
         Backend(
             "kumo_small",
             0,
+            copula_backbone=True,
             batched_pit="copula_inter.marginal.kumo_marginal:kumo_run_pit_batched",
             autoregressive=True,
             native_quantiles=999,

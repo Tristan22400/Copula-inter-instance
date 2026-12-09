@@ -353,6 +353,16 @@ in nats per valid query point. Whole-episode likelihood marginalizes one
 component for the full query set. Partition scores average separately
 evaluated subset likelihoods.
 
+### Copula head on the Kumo Tabular backbone
+
+`model=copula_kumo_small` swaps the TabICL trunk for NVIDIA Kumo Tabular-S (pretrained
+regressor from `kumo_upstream/`, quantile head replaced by the copula head, fine-tuned end
+to end; `model.kumo_pretrained=false` starts from random weights). The PIT marginal stays
+TabICL.
+
+```bash
+python -m copula_inter.train model=copula_kumo_small experiment=scm_residual training.batch_size=32
+```
 
 ### Fine-tune on real ERA5
 

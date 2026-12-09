@@ -1,0 +1,28 @@
+# @package _global_
+# Copula model on NVIDIA Kumo Tabular-S (pretrained regressor, kumo_upstream/): its row
+# embedding and ICL transformer, with the 999-quantile head replaced by the Gaussian copula
+# head (copula/backbones.py: KumoFeatureBackbone). Fine-tuned end to end with the head.
+# The frozen PIT marginal stays TabICL (tabicl.pit_ckpt), as in copula_nano.
+model:
+  backbone: kumo_small
+  kumo_pretrained: true      # false: random init with the small model's shape
+  # Recompute each transformer block in backward: B=8 tables of 1,024 rows x 100 columns
+  # otherwise exceed a 48 GB GPU (Kumo trains 8 per 80 GB H100 with torch.compile).
+  kumo_checkpoint_activations: true
+  # A feature cell exactly 0 in a non-constant column is fed as NaN (Kumo's missingness
+  # embedding): Kumo-prior episodes store missing cells as 0 after standardization.
+  kumo_zero_as_missing: false
+  rank: 128
+  sigma_jitter: 1.0e-4
+  unfreeze_backbone: true
+  correlation_parametrization: covnorm
+
+training:
+  # ~28M-parameter trunk: reserve more of the GPU for the training process than copula_nano.
+  live_tabicl_main_process_reserve_gb: 16
+  live_tabicl_group_multiplier: 3
+
+tabicl:
+  pretrained: false          # the TabICL trunk is unused; only the PIT marginal below is read
+  recompute: false
+  pit_ckpt: checkpoints/marginal/ablations/marginal_finetune_era5_run1/step_0177600_final.pt
