@@ -126,18 +126,28 @@ def parse_cc(value: Any) -> float:
         return 0.0
 
 
+# Max walltime of a default-queue job starting in daytime: margin under the 2 h/day/cluster quota.
+DAYTIME_MAX_H = 1.5
+
+
 def default_queue_cap_h(now: float) -> float:
     """Longest walltime the SLICES-FR usage policy allows a `default`-queue job starting now.
 
     Weekdays (Mon-Fri, Europe/Paris): a job may not cross 09:00 or 19:00, except
     that one submitted at or after 17:00 may cross 19:00; outside weekends a job
     lasts at most 14 h. A job starting on Friday evening or the weekend may run
-    until Monday 09:00. (The 2 h-per-day full-cluster quota is not modelled: one
-    GPU of a node is far below it.)
+    until Monday 09:00.
+
+    Daytime (09:00-19:00 Mon-Fri) usage is also capped per cluster and day at
+    2 h on all its cores (a Lille chicoree overrun, 106 %, got a warning email on
+    2026-12-04: 4 jobs x 16 cores x ~2 h10). The quota is not modelled exactly, so a
+    job starting in daytime is capped at DAYTIME_MAX_H (1.5 h) and the user must
+    keep the total of parallel daytime jobs under the quota (`usagepolicycheck -t`).
     """
     t = datetime.fromtimestamp(now, ZoneInfo("Europe/Paris"))
     if t.weekday() < 5 and 9 <= t.hour < 17:
-        return (t.replace(hour=19, minute=0, second=0, microsecond=0) - t).total_seconds() / 3600
+        until_19 = (t.replace(hour=19, minute=0, second=0, microsecond=0) - t).total_seconds() / 3600
+        return min(until_19, DAYTIME_MAX_H)
     end = t.replace(hour=9, minute=0, second=0, microsecond=0)
     if end <= t:
         end += timedelta(days=1)
