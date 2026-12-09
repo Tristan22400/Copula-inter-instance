@@ -86,13 +86,26 @@ def _load_kumo(
     pretrained: bool,
     checkpoint_activations: bool = False,
     zero_as_missing: bool = False,
+    arch: dict[str, Any] | None = None,
 ) -> KumoFeatureBackbone:
-    """Kumo Tabular regressor of the given size (weights from HF nvidia/Kumo-Tabular when pretrained)."""
+    """Kumo Tabular regressor of the given size (weights from HF nvidia/Kumo-Tabular when pretrained).
+
+    arch overrides the size's network hyper-parameters (sdm MODEL_KWARGS keys, e.g. cell_channels,
+    icl_channels, num_icl_layers) and builds a randomly initialised, narrower network; it needs
+    pretrained=False because the released weights fix the shapes.
+    """
     from sdm import Task
     from sdm.models import KumoTabular
 
-    model = KumoTabular(task=Task.regression, size=size, pretrained=pretrained)
-    core = model.models[Task.regression]
+    if arch:
+        if pretrained:
+            raise ValueError("model.kumo_arch overrides the network shape, so it needs model.kumo_pretrained=false")
+        from sdm.models.kumo.tabular.model import MODEL_KWARGS, _KumoTabular
+
+        core: Any = _KumoTabular(num_classes=0, num_quantiles=999, **{**MODEL_KWARGS[size], **arch})
+    else:
+        model = KumoTabular(task=Task.regression, size=size, pretrained=pretrained)
+        core = model.models[Task.regression]
     core.train()
     return KumoFeatureBackbone(core, checkpoint_activations=checkpoint_activations, zero_as_missing=zero_as_missing)
 
@@ -147,6 +160,14 @@ def _build_tabicl_scratch(cfg: DictConfig) -> TabICL:
     )
 
 
+def _kumo_arch(cfg: DictConfig) -> dict[str, Any] | None:
+    """cfg.model.kumo_arch as a plain dict (None when absent or empty)."""
+    from omegaconf import OmegaConf
+
+    arch = cfg.model.get("kumo_arch", None)
+    return dict(OmegaConf.to_container(arch, resolve=True)) if arch else None  # type: ignore[arg-type]
+
+
 def load_raw_backbone(name: str, cfg: DictConfig) -> nn.Module:
     """Build the named backbone before decoder stripping, from cfg.tabicl.*."""
     if name == "tabicl":
@@ -161,6 +182,7 @@ def load_raw_backbone(name: str, cfg: DictConfig) -> nn.Module:
             pretrained=bool(cfg.model.get("kumo_pretrained", True)),
             checkpoint_activations=bool(cfg.model.get("kumo_checkpoint_activations", False)),
             zero_as_missing=bool(cfg.model.get("kumo_zero_as_missing", False)),
+            arch=_kumo_arch(cfg),
         )
     raise ValueError(f"Unknown copula backbone {name!r}; expected one of {list(COPULA_BACKBONES)}.")
 

@@ -2,10 +2,11 @@
 # ---------------------------------------------------------------------------
 # Copula Transformer — production preset (single file: backbone + head)
 #
-# Backbone: pretrained TabICL regressor (loaded from HuggingFace by
-# `cfg.tabicl.ckpt`) with its quantile decoder replaced by nn.Identity().
-# Architectural hyperparameters (d_model, n_heads, n_blocks, …) come from
-# the checkpoint config — they are NOT specified here.
+# Backbone: pretrained NVIDIA Kumo Tabular-S regressor (HF nvidia/Kumo-Tabular,
+# model.backbone=kumo_small) with its 999-quantile head replaced by nn.Identity().
+# Its shape (128-channel row embedding, 512-channel 12-layer ICL transformer) is fixed by
+# the released weights. The frozen PIT marginal stays TabICL (tabicl.* below); the former
+# TabICL trunk is selected with `model.backbone=tabicl tabicl.pretrained=true`.
 #
 # The backbone is fine-tuned by default — copula correlation prediction is a
 # different task from quantile regression so the features need to adapt.
@@ -16,19 +17,22 @@
 # from-scratch fast dev-loop counterpart.
 # ---------------------------------------------------------------------------
 model:
-  backbone: tabicl           # src/copula_inter/copula/backbones.py backbone: tabicl | kumo_small
+  backbone: kumo_small       # src/copula_inter/copula/backbones.py backbone: kumo_small | tabicl
+  kumo_pretrained: true      # false: random init with the small model's shape
+  # Recompute each transformer block in backward (~28M-parameter trunk, 1,024-row tables).
+  kumo_checkpoint_activations: true
   rank: 128                  # low-rank dimension r in W ∈ R^{N×r}
   sigma_jitter: 1.0e-4     # added to diag(Σ) for Cholesky stability
   unfreeze_backbone: true  # train the backbone end-to-end alongside the head
 
 tabicl:
-  pretrained: true   # false → randomly-initialised backbone (uses arch section below)
+  pretrained: false  # true → TabICL trunk when model.backbone=tabicl (false → random init, arch below)
   # Phase A ERA5 fine-tune of the frozen TabICL marginal (src/copula_inter/finetune_marginal.py),
   # swapped in for the pretrained HF checkpoint above. Same {"config","state_dict"}
   # schema, so it's a drop-in backbone init (pretrained=true) and a drop-in
   # --tabicl_ckpt default for eval_checkpoint.py's z_train_source=tabicl.
-  ckpt: checkpoints/marginal/ablations/marginal_finetune_era5_run1/step_0177600_final.pt  # ignored when pretrained=false
-  pit_ckpt: null  # frozen PIT marginal; null = tabicl.ckpt
+  ckpt: checkpoints/marginal/ablations/marginal_finetune_era5_run1/step_0177600_final.pt  # TabICL trunk init (model.backbone=tabicl, pretrained=true); default eval marginal
+  pit_ckpt: checkpoints/marginal/ablations/marginal_finetune_era5_run1/step_0177600_final.pt  # frozen PIT marginal (TabICL)
   # Gradient checkpointing (torch.utils.checkpoint) through the pretrained
   # backbone's col/row/icl transformer stages: recomputes activations during
   # backward instead of holding them all, trading ~20-30% extra compute for a
@@ -49,7 +53,7 @@ tabicl:
   # data.z_train_tabicl_k_folds, so the val marginal matches the one the
   # model was actually conditioned on (see train()'s val_pit_k_folds).
   pit_k_folds: 10
-  # Architecture params — only used when pretrained=false.
+  # TabICL trunk architecture params — only used when model.backbone=tabicl and pretrained=false.
   # Defaults match the released tabicl-regressor-v2 checkpoint.
   # arch:
   #   embed_dim: 128

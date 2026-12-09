@@ -10,7 +10,7 @@ from copula_inter.config_path import compose_config, config_dir
 from copula_inter.copula.backbones import KumoFeatureBackbone
 from copula_inter.copula.model import build_copula_transformer
 
-pytest.importorskip("sdm.prior", reason="needs the vendored sdm (kumo_upstream/ on PYTHONPATH)")
+pytest.importorskip("sdm.models", reason="needs the structured-data-models package (uv extra kumo)")
 
 
 def _cfg(pretrained: bool = False, unfreeze: bool = True, checkpoint: bool = False) -> DictConfig:
@@ -96,3 +96,23 @@ def test_zero_as_missing_feeds_exact_zeros_as_nan_but_keeps_padding_columns() ->
     assert seen[0, 0, 0].isnan() and seen[0, 1, 1].isnan()
     assert not seen[..., 2].isnan().any() and int(seen.isnan().sum()) == 2
     KumoFeatureBackbone(_Core(), zero_as_missing=False)  # default keeps zeros
+
+
+def test_nano_preset_builds_a_narrow_from_scratch_kumo() -> None:
+    cfg = compose_config(config_dir(__file__), "config", ["model=copula_nano"])
+    assert cfg.model.backbone == "kumo_small" and not cfg.model.kumo_pretrained
+    cfg.model.rank = 8
+    model = build_copula_transformer(cfg)
+    assert model.feature_dim == 128
+    assert sum(p.numel() for p in model.parameters()) < 5_000_000
+    B, P, N, d = 2, 16, 6, 5
+    batch = {"x_train": torch.randn(B, P, d), "x_test": torch.randn(B, N, d), "z_train": torch.randn(B, P)}
+    out = model({**batch, "y_train": torch.randn(B, P)})
+    assert out["W"].shape == (B, N, 8) and torch.isfinite(out["W"]).all()
+
+
+def test_kumo_arch_needs_random_init() -> None:
+    cfg = _cfg(pretrained=True)
+    cfg.model.kumo_arch = {"icl_channels": 128, "cell_channels": 32}
+    with pytest.raises(ValueError, match="kumo_pretrained=false"):
+        build_copula_transformer(cfg)

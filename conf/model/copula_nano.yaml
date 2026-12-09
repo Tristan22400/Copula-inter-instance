@@ -5,17 +5,17 @@
 # `model=copula_nano` alone fully configures a fast run — no separate
 # backbone config needed.
 #
-# vs. the pretrained tabicl-regressor-v2 checkpoint's architecture (see the
-# commented `arch:` template in conf/model/copula_prod.yaml):
-#   embed_dim        32 vs 128  (width)
-#   col_num_blocks    1 vs 3    (depth)
-#   row_num_blocks    1 vs 3    (depth)
-#   icl_num_blocks    2 vs 12   (depth)
-# heads/inducing points/CLS tokens/ff_factor unchanged. Attention cost per
-# ICL block is O(T^2*d) vs O(T*d^2) for the QKV/FFN projections (T=P+N,
-# d=embed_dim), so shrinking episode size via CLI overrides (e.g.
-# data.P_max=64 data.N_max=32) still matters for wall-clock speed on top of
-# this width+depth cut.
+# Backbone: a from-scratch, narrow AND shallow NVIDIA Kumo Tabular network
+# (model.backbone=kumo_small with model.kumo_arch overriding the small model's shape;
+# the quantile head is replaced by the copula head). vs. Kumo Tabular-S (sdm MODEL_KWARGS):
+#   cell_channels         32 vs 128  (width of the row embedding)
+#   num_embedding_layers   1 vs 4    (depth of the row embedding)
+#   icl_channels         128 vs 512  (= cell_channels * num_readout_tokens, no row_project)
+#   num_icl_layers         2 vs 12   (depth of the ICL transformer)
+# heads (4 embedding, 8 ICL), inducing points, readout tokens and Fourier frequencies unchanged.
+# Attention cost per ICL block is O(T^2*d) vs O(T*d^2) for the QKV/FFN projections (T=P+N,
+# d=icl_channels), so shrinking episode size via CLI overrides (e.g.
+# data.P_max=64 data.N_max=32) still matters for wall-clock speed on top of this cut.
 #
 # NOTE: previously held a dead d_model/n_heads/n_layers_s1/s2/s3/n_inducing/
 # n_cls/p_max/d_max schema that build_copula_transformer (src/copula_inter/copula/model.py) never
@@ -26,6 +26,19 @@
 #     data.P_min=8 data.P_max=64 data.N_min=4 data.N_max=32 \
 #     training.live_generation=true training.ckpt_dir=./checkpoints/copula_nano
 model:
+  backbone: kumo_small
+  kumo_pretrained: false     # random init: the narrow shape below cannot load the released weights
+  kumo_arch:
+    cell_channels: 32
+    num_embedding_layers: 1
+    num_embedding_heads: 4
+    num_inducing_points: 128
+    group_size: 3
+    num_frequencies: 32
+    num_readout_tokens: 4
+    icl_channels: 128
+    num_icl_layers: 2
+    num_icl_heads: 8
   rank: 128                  # same head rank as copula_prod; backbone is smaller
   sigma_jitter: 1.0e-4
   unfreeze_backbone: true
@@ -89,15 +102,3 @@ tabicl:
   # TabICL marginal (src/copula_inter/finetune_marginal.py), swapped in for the pretrained
   # HF checkpoint.
   pit_ckpt: checkpoints/marginal/ablations/marginal_finetune_era5_run1/step_0177600_final.pt
-  arch:
-    embed_dim: 32       # vs. 128 in the pretrained checkpoint
-    col_num_blocks: 1   # vs. 3 in the pretrained checkpoint
-    col_nhead: 8         # matches pretrained
-    col_num_inds: 128    # matches pretrained
-    row_num_blocks: 1    # vs. 3 in the pretrained checkpoint
-    row_nhead: 8         # matches pretrained
-    row_num_cls: 4       # matches pretrained
-    icl_num_blocks: 2   # vs. 12 in the pretrained checkpoint
-    icl_nhead: 8         # matches pretrained
-    ff_factor: 2
-    dropout: 0.0
