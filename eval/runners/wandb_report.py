@@ -1,4 +1,4 @@
-"""Compare training runs from wandb: full NLL = marginal + copula, each against independence and the oracle.
+"""Compare training runs from wandb: full NLL = marginal + copula, against independence and the oracle limit.
 
 Usage:
     python -m eval.runners.wandb_report filter=_PN_ since=2026-11-09
@@ -9,10 +9,16 @@ the last logged validation step:
     full          val/y_nll_total         learned marginal + copula, on the marginal's own z
     marginal      val/y_nll_marginal      the same run's full NLL under independence (copula = 0)
     copula        val/y_nll_copula        full - marginal: < 0 helps, > 0 is worse than independence
-    copula exact  oracle_diag/copula_nll  copula NLL on analytic z (exact marginal): the GP correlation only
-    oracle        the GP posterior: oracle full = oracle marginal + oracle copula, oracle copula = -headroom
-Full NLLs are comparable only between runs scored on the same validation set (same oracle full), and
-the marginal part only between runs whose marginal setup (listed at the end) differs as intended.
+    oracle full   val/y_nll_oracle_posterior  the oracle limit: exact GP posterior NLL
+    gap           full - oracle full         what is left to the oracle limit
+Only runs older than the removal of the analytic-z diagnostics also have
+    copula exact  oracle_diag/copula_nll      copula NLL on analytic z (exact marginal): the GP correlation only
+    headroom      oracle_diag/copula_headroom the oracle copula gain: oracle copula = -headroom, oracle marginal =
+                                              oracle full - oracle copula, and the excess of each part over them
+Those columns are left out (NaN in the records) for runs without them. Full NLLs are comparable only
+between runs scored on the same validation set (same oracle full), and the marginal part only between runs
+whose marginal setup (listed at the end) differs as intended. For runs trained on on-disk data the oracle
+limit is measured on a separate 32-episode probe, not on the validation episodes, so their gap is indicative.
 The size grid (runs trained with baselines.size_grid_enabled=true) gives the exact-z copula NLL per
 (P, N) cell as size_fit/<cell>/gap_nll - headroom; independence is 0 and the oracle is -headroom.
 """
@@ -62,12 +68,18 @@ def _finite(x: object) -> bool:
 
 
 def decompose(row: dict[str, float]) -> dict[str, float]:
-    """One validation row split into marginal + copula for the run and the oracle, and the excess of each part."""
+    """One validation row split into marginal + copula, the gap to the oracle limit, and (old runs) the oracle split.
+
+    Every field the row lacks is NaN: copula_exact, headroom and what derives from them
+    (oracle_copula, oracle_marginal, excess_marginal, excess_copula) for runs without oracle_diag/* keys,
+    oracle_full and the gap for runs without an oracle limit.
+    """
     out = {name: float(row.get(key, math.nan)) for name, key in VAL_KEYS.items()}
     out["step"] = float(row.get("_step", math.nan))
     out["oracle_copula"] = -out["headroom"]
     out["oracle_marginal"] = out["oracle_full"] - out["oracle_copula"]
-    out["excess"] = out["full"] - out["oracle_full"]
+    out["gap_oracle"] = out["full"] - out["oracle_full"]
+    out["excess"] = out["gap_oracle"]
     out["excess_marginal"] = out["marginal"] - out["oracle_marginal"]
     out["excess_copula"] = out["copula"] - out["oracle_copula"]
     return out
@@ -150,66 +162,71 @@ def _sort_value(record: dict[str, Any], sort_by: str) -> float:
     return value if _finite(value) else math.inf
 
 
+def _any_finite(records: list[dict[str, Any]], key: str) -> bool:
+    return any(_finite(r["last"].get(key)) for r in records)
+
+
+def _oracle_header(o: dict[str, float]) -> str:
+    if _finite(o["oracle_copula"]):
+        return (
+            f"## Validation set with oracle full {_fmt(o['oracle_full'])} = marginal {_fmt(o['oracle_marginal'])} "
+            f"+ copula {_fmt(o['oracle_copula'])}\n"
+        )
+    if _finite(o["oracle_full"]):
+        return f"## Validation set with oracle limit {_fmt(o['oracle_full'])}\n"
+    return "## Runs without an oracle limit\n"
+
+
 def render(records: list[dict[str, Any]]) -> str:
-    """Markdown: one decomposition table per validation set, the best steps, the size grid, the marginal setups."""
+    """Markdown: one decomposition table per validation set, the best steps, the size grid, the marginal setups.
+
+    Columns that need oracle_diag/* keys (oracle split, copula exact z) appear only when some run has them.
+    """
     out: list[str] = []
     groups: dict[str, list[dict[str, Any]]] = {}
     for r in records:
         groups.setdefault(_fmt(r["last"]["oracle_full"]), []).append(r)
-    for oracle_full, group in groups.items():
-        o = group[0]["last"]
-        out.append(
-            f"## Validation set with oracle full {oracle_full} = marginal {_fmt(o['oracle_marginal'])} "
-            f"+ copula {_fmt(o['oracle_copula'])}\n"
-        )
-        out.append(
-            markdown_table(
-                [
-                    "run",
-                    "state",
-                    "step",
-                    "marginal (= indep.)",
-                    "+ copula",
-                    "**full**",
-                    "excess: marg. + cop.",
-                    "copula exact z",
-                ],
-                [
-                    [
-                        r["label"],
-                        r["state"],
-                        str(int(r["last"]["step"])),
-                        _fmt(r["last"]["marginal"]),
-                        _fmt(r["last"]["copula"]),
-                        f"**{_fmt(r['last']['full'])}**",
-                        f"{_fmt(r['last']['excess_marginal'])} {_fmt(r['last']['excess_copula'])}",
-                        _fmt(r["last"]["copula_exact"]),
-                    ]
-                    for r in group
-                ],
-            )
-            + "\n"
-        )
+    for group in groups.values():
+        out.append(_oracle_header(group[0]["last"]))
+        with_split = _any_finite(group, "excess_copula")
+        with_exact = _any_finite(group, "copula_exact")
+        headers = ["run", "state", "step", "marginal (= indep.)", "+ copula", "**full**", "gap to oracle"]
+        if with_split:
+            headers.append("excess: marg. + cop.")
+        if with_exact:
+            headers.append("copula exact z")
+        rows = []
+        for r in group:
+            last = r["last"]
+            row = [
+                r["label"],
+                r["state"],
+                str(int(last["step"])),
+                _fmt(last["marginal"]),
+                _fmt(last["copula"]),
+                f"**{_fmt(last['full'])}**",
+                _fmt(last["gap_oracle"]),
+            ]
+            if with_split:
+                row.append(f"{_fmt(last['excess_marginal'])} {_fmt(last['excess_copula'])}")
+            if with_exact:
+                row.append(_fmt(last["copula_exact"]))
+            rows.append(row)
+        out.append(markdown_table(headers, rows) + "\n")
 
     def _at(rec: dict[str, Any] | None, key: str) -> str:
         return f"{_fmt(rec[key])} @ {int(rec['step'])}" if rec else "—"
 
     out.append("## Best validation step\n")
-    out.append(
-        markdown_table(
-            ["run", "best full", "best copula exact z", "last copula exact z"],
-            [
-                [
-                    r["label"],
-                    _at(r["best_full"], "full"),
-                    _at(r["best_copula_exact"], "copula_exact"),
-                    _fmt(r["last"]["copula_exact"]),
-                ]
-                for r in records
-            ],
-        )
-        + "\n"
-    )
+    with_exact = _any_finite(records, "copula_exact")
+    headers = ["run", "best full"] + (["best copula exact z", "last copula exact z"] if with_exact else [])
+    rows = []
+    for r in records:
+        row = [r["label"], _at(r["best_full"], "full")]
+        if with_exact:
+            row += [_at(r["best_copula_exact"], "copula_exact"), _fmt(r["last"]["copula_exact"])]
+        rows.append(row)
+    out.append(markdown_table(headers, rows) + "\n")
     gridded = [r for r in records if r["grid_last"]]
     if gridded:
         ref = gridded[0]["grid_last"]
@@ -280,13 +297,37 @@ def run_label(run: Any) -> str:
     return _base(ckpt_dir) if ckpt_dir else str(run.name)
 
 
+_REQUIRED_VAL = ("full", "marginal", "copula")
+
+
+def _val_rows(run: Any) -> list[dict[str, float]]:
+    """The run's validation rows keyed by VAL_KEYS values, merged by step.
+
+    scan_history(keys=...) only returns rows that have every key, so a run that lacks an optional key
+    (copula_exact, headroom, oracle_full) would otherwise lose all its rows. Each optional key is read
+    on its own and merged into the full/marginal/copula rows by step.
+    """
+
+    def read(keys: list[str]) -> list[dict[str, float]]:
+        return [{k: v for k, v in row.items() if v is not None} for row in run.scan_history(keys=[*keys, "_step"])]
+
+    by_step: dict[Any, dict[str, float]] = {}
+    for row in read([VAL_KEYS[name] for name in _REQUIRED_VAL]):
+        by_step.setdefault(row["_step"], {}).update(row)
+    for name, key in VAL_KEYS.items():
+        if name in _REQUIRED_VAL:
+            continue
+        for row in read([key]):
+            if row["_step"] in by_step:
+                by_step[row["_step"]].update(row)
+    return [by_step[step] for step in sorted(by_step)]
+
+
 def fetch_run(run: Any) -> RunData:
     """Read one wandb.apis.public.Run into RunData."""
     config = dict(run.config)
     label = run_label(run)
-    val_rows = [
-        {k: v for k, v in row.items() if v is not None} for row in run.scan_history(keys=[*VAL_KEYS.values(), "_step"])
-    ]
+    val_rows = _val_rows(run)
     headroom: dict[tuple[int, int], float] = {}
     for key, value in run.summary.items():
         m = _CELL_HEADROOM.match(key)
@@ -301,7 +342,7 @@ def fetch_run(run: Any) -> RunData:
 
 @dataclass
 class WandbReportSpec:
-    """Compare training runs from wandb on full NLL (marginal + copula) and the size grid."""
+    """Compare training runs from wandb on full NLL (marginal + copula), the oracle limit and the size grid."""
 
     # entity/project to read.
     project: str = "iliass-lasri-team/copula-inter-instance"
@@ -315,7 +356,8 @@ class WandbReportSpec:
     states: list[str] = field(default_factory=lambda: ["running", "finished"])
     # Newest runs to scan before filtering.
     max_runs: int = 200
-    # Sort key: a decomposition field (full, marginal, copula, copula_exact, excess, ...) or grid.
+    # Sort key: a decomposition field (full, marginal, copula, gap_oracle, plus copula_exact and the
+    # excess_* fields for runs that have them) or grid. Runs lacking the field sort last.
     sort_by: str = "full"
     # Also write the per-run records as JSON here.
     out: str | None = None

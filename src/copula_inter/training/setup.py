@@ -19,11 +19,8 @@ from copula_inter.training.adaptive_sampling import (
 from copula_inter.training.checkpointing import load_checkpoint
 from copula_inter.training.era5_probes import _build_era5_val_batches, _build_era5_viz_batch
 from copula_inter.training.probe_batches import (
-    _build_analytic_val_z,
     _build_posterior_probe_batches,
     _build_size_grid_batches,
-    _build_synthetic_kernel_batches,
-    _build_tabicl_kernel_fit_z,
     _build_tabicl_val_z,
     size_grid_key,
 )
@@ -145,14 +142,11 @@ class TrainData:
 
 @dataclass
 class ValidationProbes:
-    """Fixed validation probes (synthetic kernel families, posterior probes, ERA5) and their precomputed z."""
+    """Fixed validation probes (posterior probe, size grid, ERA5) and their precomputed z."""
 
-    synth_kernel_batches: dict[str, dict]
     posterior_probe: dict | None
     pit_ckpt: str | None
     tabicl_val_z: dict
-    analytic_val_z: dict
-    tabicl_kernel_fit_z: dict
     era5_val_batches: dict
     era5_viz_batch: dict | None
     # size_fit/* (P, N) grid cells; empty unless baselines.size_grid_enabled.
@@ -384,24 +378,20 @@ def build_validation_probes(
     val_episodes_meta: dict[int, list[dict]] | None,
     val_loader: ValLoader,
 ) -> ValidationProbes:
-    """Build the fixed validation probes (synthetic kernel families, posterior probes, ERA5) and their TabICL/analytic z_train."""
+    """Build the fixed validation probes (posterior probe, size grid, ERA5) and their TabICL z_train."""
     if not bool(t.startup_probes):
         print(
             "[train] training.startup_probes=false: skipping the validation probes "
-            "(no kernel_fit/*, era5_fit/*, oracle_diag/* or measured TabICL mix fractions)."
+            "(no era5_fit/*, oracle limit or measured TabICL mix fractions)."
         )
         return ValidationProbes(
-            synth_kernel_batches={},
             posterior_probe=None,
             pit_ckpt=resolve_pit_ckpt(cfg),
             tabicl_val_z={},
-            analytic_val_z={},
-            tabicl_kernel_fit_z={},
             era5_val_batches={},
             era5_viz_batch=None,
         )
     baselines_on = bool(cfg.get("baselines", {}).get("enabled", True))
-    synth_kernel_batches = _build_synthetic_kernel_batches(cfg, device) if baselines_on else {}
     # Fallback posterior probe when the val loader has no kernel metadata (disk or ERA5).
     posterior_probe = (
         _build_posterior_probe_batches(cfg, device) if (baselines_on and val_episodes_meta is None) else None
@@ -424,19 +414,9 @@ def build_validation_probes(
     pit_ckpt = resolve_pit_ckpt(cfg)
     # A generic z_train_source (tabpfn35_fast, kumo_small) is the run's marginal:
     # val/y_nll_* and era5_fit/* are scored through it (_generic_marginal_probes),
-    # while TabICL keeps feeding only its own diagnostics (kernel_fit z, mix fractions).
+    # while TabICL keeps feeding only its own diagnostics (mix fractions).
     generic_marginal = z_train_source_of(cfg) in GENERIC_MARGINAL_BACKENDS
     tabicl_val_z: dict = {}
-    tabicl_kernel_fit_z: dict = {}
-    # Analytic z for the oracle_diag/* metrics when the val batches use a TabICL PIT.
-    analytic_val_z: dict = {}
-    if val_episodes_meta is not None and z_train_source_of(cfg) != "analytic":
-        print(
-            "[train] Building the exact analytic-GP PIT cache for oracle_diag/* "
-            f"(data.z_train_source={z_train_source_of(cfg)} puts the val "
-            "batches in TabICL's z-space)..."
-        )
-        analytic_val_z = _build_analytic_val_z(val_loader, val_episodes_meta, device)
     # ERA5 probes, built while tabicl_marginal is loaded. Without pit_ckpt the
     # branch below uses tabicl.ckpt directly.
     era5_val_batches: dict = {}
@@ -463,12 +443,6 @@ def build_validation_probes(
                 )
         if not generic_marginal:
             tabicl_val_z = _build_tabicl_val_z(val_loader, tabicl_marginal, val_pit_k_folds, device)
-        if synth_kernel_batches:
-            print(
-                "[train] Building TabICL PIT cache for kernel_fit/<family> "
-                "probes (feeds training.adaptive_kernel_signal='tabicl')..."
-            )
-            tabicl_kernel_fit_z = _build_tabicl_kernel_fit_z(synth_kernel_batches, tabicl_marginal, pit_k_folds, device)
         if tabicl_mix_weights is not None:
             floor_frac = float(cfg.data.get("z_train_tabicl_mix_floor_frac", 0.05))
             max_frac = float(cfg.data.get("z_train_tabicl_mix_max_frac", 0.35))
@@ -548,12 +522,9 @@ def build_validation_probes(
                 f"distribution, not data.z_train_source={z_train_source_of(cfg)}."
             )
     return ValidationProbes(
-        synth_kernel_batches=synth_kernel_batches,
         posterior_probe=posterior_probe,
         pit_ckpt=pit_ckpt,
         tabicl_val_z=tabicl_val_z,
-        analytic_val_z=analytic_val_z,
-        tabicl_kernel_fit_z=tabicl_kernel_fit_z,
         era5_val_batches=era5_val_batches,
         era5_viz_batch=era5_viz_batch,
         size_grid_batches=size_grid_batches,

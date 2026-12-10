@@ -491,8 +491,8 @@ z_train_marginal_ckpt: null
 # above), so that difference shifts the total NLL by an amount that has
 # nothing to do with the model. train() now follows this value for the val
 # PIT whenever z_train_source is "tabicl"/"tabicl_split"; tabicl.pit_k_folds
-# still governs where the fold count is a free choice (the kernel_fit/<family>
-# probes, the z_train mix-gap measurement).
+# still governs where the fold count is a free choice (the z_train mix-gap
+# measurement).
 z_train_tabicl_k_folds: 5
 # The K-fold passes that give the context rows their z_train are skipped (z_train = 0, one forward pass per
 # episode instead of K + 1) when z_train_source is a batched backend (tabpfn35_fast, kumo_small, kumo_large) and
@@ -521,13 +521,10 @@ z_train_split_calib_frac: 1.0
 #
 # The per-family fraction is set ONCE at training startup (train.py::
 # _compute_tabicl_z_train_gap / _tabicl_gap_to_mix_frac) by default, not
-# re-adapted during training like training.adaptive_kernel_sampling's
-# kernel_weights: the TabICL-vs-analytic z_train gap is a property of the
-# frozen TabICL marginal's quantile-head approximation quality for that
-# kernel family, not of the copula model being trained, so unlike
-# adaptive_kernel_sampling's regret signal (which moves as the model
-# improves) it isn't a moving target and doesn't strictly need re-measuring
-# during training -- but see z_train_tabicl_mix_adaptive below to opt into
+# re-adapted during training: the TabICL-vs-analytic z_train gap is a property
+# of the frozen TabICL marginal's quantile-head approximation quality for that
+# kernel family, not of the copula model being trained, so it isn't a moving
+# target and doesn't strictly need re-measuring during training -- but see z_train_tabicl_mix_adaptive below to opt into
 # periodic re-measurement anyway (e.g. if the TabICL checkpoint used for
 # this diagnostic changes meaning across a long run, or just for closer
 # monitoring). Families with a larger measured gap (harder for TabICL to
@@ -578,8 +575,7 @@ z_train_tabicl_mix_adaptive: false
 # mean_fn_enabled above, and so applies uniformly (and invisibly to train.py)
 # to every caller: the disk pipeline (generate_pit_dataset.py, baked
 # permanently into the saved shards), live_generation (re-corrupted fresh
-# every call), AND validation/kernel-probe batches (build_fixed_live_val_batches/
-# _build_synthetic_kernel_batches in train.py). Off by default -- opt in per
+# every call), AND validation batches (build_fixed_live_val_batches). Off by default -- opt in per
 # run/fine-tune.
 z_train_corruption_enabled: false
 # Fraction of episodes corrupted at all per generate_gp_batch call; the rest

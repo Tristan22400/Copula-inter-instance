@@ -246,52 +246,19 @@ training:
   # storage. Still a true per-epoch permutation, just chunked randomization.
   shard_block_shards: 16
   plot_val_every: 1000  # generate val plots every N steps (0 = never)
-  # Build the fixed validation probes at startup (synthetic kernel families,
-  # posterior probe, TabICL/analytic PIT caches of the val set, the TabICL mix
-  # gap measurement, ERA5 probes). false skips all of them for a fast start:
-  # val/* is still logged, but kernel_fit/*, era5_fit/*, oracle_diag/* and the
-  # measured TabICL mix fractions are not.
+  # Build the fixed validation probes at startup (posterior probe for the oracle
+  # limit, size_fit grid, TabICL PIT caches of the val set, the TabICL mix gap
+  # measurement, ERA5 probes). false skips all of them for a fast start: val/*
+  # is still logged, but era5_fit/*, size_fit/*, val/y_nll_oracle_posterior and
+  # the measured TabICL mix fractions are not.
   startup_probes: true
-  # Adaptive kernel-family sampling for live generation: bias
-  # live_dataset.py's kernel-chain sampling (gp_episodes._sample_kernel_chain_
-  # structure) toward the kernel families the model currently fits worst,
-  # instead of sampling _COMPOSABLE_KERNELS uniformly. Only takes effect when
-  # live_generation=true AND cfg.data.systematic_composition=true (the active
-  # sampling path this feature hooks into). Uses the existing per-family
-  # kernel_fit/<family>/{copula_nll,oracle_copula_nll} validation probes
-  # (baselines.* below) as the performance signal — DoReMi/GroupDRO-style
-  # exponentiated-gradient update on the oracle gap (regret), see
-  # train.py::_update_adaptive_kernel_weights. false (default) leaves
-  # sampling exactly as before this feature existed.
-  adaptive_kernel_sampling: true
-  # Exponentiated-gradient step size η applied to the per-family oracle gap
-  # (copula_nll - oracle_copula_nll, typically O(0.1-1) in this codebase's
-  # units — unlike the cross-entropy-scale losses DoReMi tuned η against, so
-  # this default is a starting point, not a validated value; watch
-  # val/kernel_sampling_weight/<family> for over/under-reaction and adjust).
-  adaptive_kernel_lr: 1.0
-  # Uniform-blend floor per family after each update (DoReMi-style
-  # anti-starvation term) — keeps every family's sampling weight above
-  # floor/len(_COMPOSABLE_KERNELS) even if it looks perfectly fit, so it
-  # still gets occasional practice instead of being fully dropped from the
-  # curriculum.
-  adaptive_kernel_floor: 0.05
-  # Which per-family regret signal adaptive_kernel_sampling above chases (see
-  # train.py::_update_adaptive_kernel_weights):
-  #   "tabicl" (default) -- kernel_fit/<family>/gap_nll_tabicl: the model's
-  #     total Y-space NLL scored against TabICL's own frozen K-fold PIT (a
-  #     real, imperfect marginal), minus gp_analytical_posterior's true
-  #     Bayes-optimal ceiling for that family -- biases live-generation
-  #     sampling toward families where the model performs worst under a
-  #     realistic, non-oracle marginal (the deployment-facing signal, not the
-  #     idealized one). Only available once a PIT checkpoint is configured
-  #     (see pit.py::resolve_pit_ckpt); any family missing it (no PIT
-  #     checkpoint, or a degenerate probe) falls back to that family's own
-  #     oracle gap below rather than zeroing its signal.
-  #   "oracle" -- oracle_diag/kernel_fit/<family>/gap_nll instead: the
-  #     identical gap, but scored against the exact analytic-GP PIT rather
-  #     than TabICL's approximation of it.
-  adaptive_kernel_signal: tabicl
+  # Adaptive kernel-family sampling for live generation: allocate the shared
+  # per-family kernel-sampling weight tensor (uniform) the generation workers
+  # read (live_dataset.py kernel-chain sampling; needs live_generation=true AND
+  # cfg.data.systematic_composition=true). The validation-driven update that
+  # moved these weights (kernel_fit/* regret) was removed together with the
+  # kernel_fit probes, so with true the weights stay uniform: leave false.
+  adaptive_kernel_sampling: false
   # Muon optimizer (Jordan et al. 2024b / Moonlight Liu et al. 2025)
   muon_lr: 2.0e-4             # base LR; effective LR = muon_lr * 0.2 * sqrt(max(n,m))
   muon_lr_min: 1.0e-6         # cosine decay floor
@@ -313,40 +280,23 @@ training:
   # CUDA autocast in their batched forwards; false = float32.
   marginal_inference_amp: false
 
-# Model-fit-to-classical-kernel diagnostic, evaluated each validation loop:
-#   val/kernel_fit/<kernel>/{copula_nll,corr_mse,corr_mae,corr_pearson}
-# For each kernel family below, a fixed batch of synthetic episodes is
-# generated once (at startup) via gp_episodes.generate_gp_batch — the same
-# (x_train, z_train, x_test, R_star, ...) construction as real training data,
-# but with the generative kernel forced to that single family instead of this
-# run's usual composite/systematic mixture. Every validation call then runs
-# the CURRENT model on this frozen probe set, so kernel_fit/<kernel> moves
-# with training progress (unlike a fixed, data-only baseline would).
+# Fixed validation probes, built once at startup (the TabICL z_train mix
+# measurement, the oracle-limit posterior probe, the size_fit grid and the ERA5
+# probes). Every validation call then runs the CURRENT model on these frozen
+# sets, so the scores move with training progress.
 baselines:
   enabled: true
-  # polynomial added (2026-08-13) alongside adaptive_kernel_sampling above: it
-  # was in gp_episodes._COMPOSABLE_KERNELS (the live-sampling pool) but had no
-  # probe here, so it had no kernel_fit signal and adaptive_kernel_sampling
-  # couldn't see it. periodic is kept for the kernel_fit/periodic/* diagnostic
-  # (useful on its own even off the sampling curriculum), even though
-  # composite_exclude_kernels (conf/data/gp_tasks.yaml) excludes it from the
-  # live-sampling pool by default -- train.py's adaptive_kernel_sampling loop
-  # now skips updating/logging val/kernel_sampling_weight for any family in
-  # composite_exclude_kernels, so this probe no longer feeds a weight number
-  # that would otherwise look meaningful but never actually move sampling.
-  kernels: [dot_product, rbf, matern12, matern32, matern52, rational_quadratic, periodic, polynomial]
-  synth_n_episodes: 64      # fixed episodes generated once per kernel family
+  synth_n_episodes: 64      # episodes per kernel family of the TabICL z_train mix measurement
   synth_seed: 20260718      # fixed seed -> same probe episodes every run
-  # oracle_diag/gap_nll's episode count (train.py::_build_posterior_probe_batches),
-  # defaulted to a much smaller 64 in code. Tied to training.val_episodes so
-  # gap_nll is measured over the same number of episodes as the rest of val/'s
-  # metrics instead of a separate, noisier small sample -- gp_analytical_posterior
-  # is already called this many times per family in the kernel_fit/* loop above,
-  # so the added per-validate() cost here is small by comparison.
-  posterior_probe_n_episodes: ${training.val_episodes}
+  # Episodes of the separately drawn probe behind val/y_nll_oracle_posterior
+  # (train.py::_build_posterior_probe_batches), used when the val loader has no
+  # kernel metadata (on-disk data, ERA5 live). The oracle limit is a mean of
+  # per-episode closed forms, so a few episodes suffice; 500 episodes with the
+  # SCM prior OOMed a 31 GB job.
+  posterior_probe_n_episodes: 32
   # Context/test-set sizes for the probe, pinned independent of this run's own
   # conf/data/gp_tasks.yaml P_min/P_max/N_min/N_max (which do change between
-  # runs) so kernel_fit/<family>/* stays a fixed, cross-run-comparable
+  # runs) so the TabICL z_train mix measurement stays a fixed, cross-run-comparable
   # benchmark instead of silently reshaping with each run's own data config.
   probe_P_min: 32
   probe_P_max: 512
@@ -370,7 +320,7 @@ baselines:
   # era5_fit/<region>/* validation metrics (see train.py::_build_era5_val_batches):
   # real ARCO-ERA5 spatial-correlation probes, one per src/copula_inter/era5/regions.py
   # entry, scored against empirical Pearson correlation (no GP oracle exists for
-  # real data, unlike kernel_fit/<family> above). Fetched/PIT'd once before
+  # real data). Fetched/PIT'd once before
   # training starts and cached -- only the model forward pass re-runs every
   # validate() call. Kept deliberately small (grid_size/n_days_probe) since this
   # adds real forward passes to EVERY validation call, not a one-off sweep.

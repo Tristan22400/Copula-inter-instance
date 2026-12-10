@@ -18,10 +18,7 @@ import os
 import traceback
 from typing import TYPE_CHECKING, Any
 
-from copula_inter.training.adaptive_sampling import (
-    _refresh_tabicl_mix_weights,
-    _update_adaptive_kernel_weights,
-)
+from copula_inter.training.adaptive_sampling import _refresh_tabicl_mix_weights
 from copula_inter.training.checkpointing import save_checkpoint
 from copula_inter.training.probe_batches import (
     _sigma_stats,
@@ -296,45 +293,10 @@ def _fmt_metric(metrics: dict[str, float], key: str, spec: str) -> str:
     return format(value, spec) if math.isfinite(value) else "n/a"
 
 
-_warned_no_kernel_signal = False
-
-
-def _update_kernel_sampling(
-    cfg: DictConfig, adaptive_kernel_weights: torch.Tensor, metrics: dict[str, float], log_dict: dict[str, Any]
-) -> None:
-    """Move the adaptive kernel-family sampling weights toward the families validation scores worst."""
-    t = cfg.training
-    excluded_kernels = set(getattr(cfg.data, "composite_exclude_kernels", None) or [])
-    if not any(k.startswith(("oracle_diag/kernel_fit/", "kernel_fit/")) for k in metrics):
-        # No per-family signal (training.startup_probes=false skips the kernel_fit probes): every
-        # gap would read 0 and the floor would drag the mixture toward uniform. Hold the weights.
-        global _warned_no_kernel_signal
-        if not _warned_no_kernel_signal:
-            print("[train] adaptive kernel sampling: no kernel_fit/* metrics at validation; weights held")
-            _warned_no_kernel_signal = True
-        new_kernel_weights = adaptive_kernel_weights.clone()
-    else:
-        new_kernel_weights = _update_adaptive_kernel_weights(
-            adaptive_kernel_weights,
-            metrics,
-            float(t.get("adaptive_kernel_lr", 1.0)),
-            float(t.get("adaptive_kernel_floor", 0.05)),
-            exclude=excluded_kernels,
-            signal=str(t.get("adaptive_kernel_signal", "tabicl")),
-        )
-    # In-place update of the shared-memory tensor the workers read.
-    adaptive_kernel_weights.copy_(new_kernel_weights)
-    # Excluded families are never sampled; don't log their weights.
-    for i, family in enumerate(_COMPOSABLE_KERNELS):
-        if family in excluded_kernels:
-            continue
-        log_dict[f"val/kernel_sampling_weight/{family}"] = float(new_kernel_weights[i])
-
-
 def _validate_and_log(
     step: int, cfg: DictConfig, device: str, model: CopulaTabICL, data: TrainData, probes: ValidationProbes, lr: float
 ) -> None:
-    """Run validation, adapt kernel sampling weights if enabled, and log/print the metrics."""
+    """Run validation and log/print the metrics."""
     plot_val_every = int(cfg.training.get("plot_val_every", 5000))
     do_plot = plot_val_every > 0 and step % plot_val_every == 0
     metrics, plot_figs = validate(
@@ -344,10 +306,7 @@ def _validate_and_log(
         device,
         step=step,
         do_plot=do_plot,
-        synth_kernel_batches=probes.synth_kernel_batches,
         tabicl_val_z=probes.tabicl_val_z,
-        analytic_val_z=probes.analytic_val_z,
-        tabicl_kernel_fit_z=probes.tabicl_kernel_fit_z,
         era5_val_batches=probes.era5_val_batches,
         era5_viz_batch=probes.era5_viz_batch,
         posterior_probe=probes.posterior_probe,
@@ -355,35 +314,18 @@ def _validate_and_log(
         include_oracle_diagnostics=bool(cfg.training.get("startup_probes", True)),
         size_grid_batches=probes.size_grid_batches,
     )
-    # oracle_diag/* keys are logged as-is; others get the val/ prefix.
-    log_dict: dict[str, Any] = {(k if k.startswith("oracle_diag/") else f"val/{k}"): v for k, v in metrics.items()}
-    if data.adaptive_kernel_weights is not None:
-        _update_kernel_sampling(cfg, data.adaptive_kernel_weights, metrics, log_dict)
+    log_dict: dict[str, Any] = {f"val/{k}": v for k, v in metrics.items()}
     if plot_figs:
         # ERA5 diagnostic figures, keyed by panel name.
         for key, fig in plot_figs.items():
             log_dict[key] = wandb.Image(fig)
             plt.close(fig)
     wandb.log(log_dict, step=step)
-    # cop_gap = copula gap / total available copula improvement (gap > headroom
-    # means worse than independence). corr_kl is the noise-free KL(R_post || Sigma).
-    cop_gap = metrics.get("oracle_diag/copula_gap", float("nan"))
-    headroom = metrics.get("oracle_diag/copula_headroom", float("nan"))
-    cop_gap_str = f"{cop_gap:.4f}/{headroom:.4f}" if math.isfinite(cop_gap) and math.isfinite(headroom) else "n/a"
-    z_label = "analytic_z" if bool(cfg.training.get("startup_probes", True)) else "val_z"
-    sigma_off_mean = metrics[f"sigma_offdiag_mean_{z_label}"]
-    sigma_off_std = metrics[f"sigma_offdiag_std_{z_label}"]
-    sigma_off_abs_mean = metrics[f"sigma_offdiag_abs_mean_{z_label}"]
     print(
         f"[{step:6d}] VAL  "
         f"total={_fmt_metric(metrics, 'y_nll_total', '.4f')}  "
-        f"gap_post={_fmt_metric(metrics, 'oracle_diag/gap_nll', '.4f')}  "
-        f"corr_r={_fmt_metric(metrics, 'oracle_diag/corr_pearson', '.3f')}  "
-        f"od_μ={sigma_off_mean:+.4f} od_σ={sigma_off_std:.4f} od_|r|={sigma_off_abs_mean:.4f}  "
-        f"cop_std={_fmt_metric(metrics, 'oracle_diag/copula_nll_std', '.4f')}  "
         f"cop_tabicl={_fmt_metric(metrics, 'y_nll_copula', '.4f')}  "
-        f"cop_gap={cop_gap_str}  "
-        f"corr_kl={_fmt_metric(metrics, 'oracle_diag/corr_kl', '.4f')}  "
+        f"oracle_post={_fmt_metric(metrics, 'y_nll_oracle_posterior', '.4f')}  "
         f"lr={lr:.2e}"
     )
     if probes.size_grid_batches:

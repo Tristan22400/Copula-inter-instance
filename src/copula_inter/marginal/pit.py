@@ -1012,31 +1012,6 @@ def gp_analytical_posterior(task: dict, eig_floor: float = 1e-6) -> dict:
     }
 
 
-def gaussian_corr_kl(R_model: torch.Tensor, R_post: torch.Tensor) -> float:
-    """Per-point KL(N(0, R_post) || N(0, R_model)) between two correlation matrices.
-
-        KL / n = 0.5 * [tr(R_model^{-1} R_post) - n + log|R_model| - log|R_post|] / n
-
-    Zero iff R_model == R_post. Returns +inf if R_model is not positive definite.
-    """
-    A = R_model.double()
-    B = R_post.double()
-    n = A.shape[-1]
-    try:
-        L = torch.linalg.cholesky(A)
-    except Exception:
-        return float("inf")
-    if not torch.isfinite(L).all():
-        return float("inf")
-    log_det_model = 2.0 * torch.log(torch.diagonal(L)).sum()
-    trace = torch.diagonal(torch.cholesky_solve(B, L)).sum()
-    sign, log_det_post = torch.linalg.slogdet(B)
-    if sign.item() <= 0:
-        return float("inf")
-    val = 0.5 * (trace - n + log_det_model - log_det_post) / n
-    return float(val.item())
-
-
 def compute_context_z_train(
     x_train_norm: np.ndarray,
     context_values: np.ndarray,

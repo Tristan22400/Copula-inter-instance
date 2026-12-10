@@ -1,10 +1,9 @@
-"""Adaptive kernel-family weights and the TabICL/analytic z_train mix fraction."""
+"""The TabICL/analytic z_train mix fraction: per-family z_train gap measurement and its mapping to mix fractions."""
 
 from __future__ import annotations
 
 import gc
 import math
-from typing import Optional
 
 import torch
 from omegaconf import DictConfig, OmegaConf
@@ -20,51 +19,6 @@ from copula_inter.marginal.pit import (
     load_tabicl,
 )
 from copula_inter.training.probe_batches import _name_seed
-
-
-def _update_adaptive_kernel_weights(
-    prev_weights: torch.Tensor,
-    metrics: dict,
-    lr: float,
-    floor: float,
-    exclude: Optional[set] = None,
-    signal: str = "oracle",
-) -> torch.Tensor:
-    """Exponentiated-gradient update of per-family kernel sampling weights (_COMPOSABLE_KERNELS order).
-
-    The per-family gap is oracle_diag/kernel_fit/<family>/gap_nll for
-    signal="oracle", or kernel_fit/<family>/gap_nll_tabicl for signal="tabicl"
-    (falling back to the oracle gap where missing). Missing families and
-    families in exclude get gap 0.
-
-        w' = prev * exp(lr * gap), normalized
-        w = (1 - floor) * w' + floor / n_families
-
-    Returns a new tensor; the caller copies it into the shared tensor.
-    """
-    exclude = exclude or set()
-    n = len(_COMPOSABLE_KERNELS)
-    gaps = torch.zeros(n, dtype=torch.float32)
-    for i, family in enumerate(_COMPOSABLE_KERNELS):
-        if family in exclude:
-            continue
-        gap_nll = metrics.get(f"oracle_diag/kernel_fit/{family}/gap_nll")
-        if signal == "tabicl":
-            gap_nll_tabicl = metrics.get(f"kernel_fit/{family}/gap_nll_tabicl")
-            if gap_nll_tabicl is not None:
-                gap_nll = gap_nll_tabicl
-        if gap_nll is not None and math.isfinite(gap_nll):
-            gaps[i] = gap_nll
-    # Clamp the exponent so one extreme gap cannot overflow exp().
-    exponent = torch.clamp(lr * gaps, min=-30.0, max=30.0)
-    raw = prev_weights.float() * torch.exp(exponent)
-    total = raw.sum()
-    uniform = torch.full((n,), 1.0 / n, dtype=torch.float32)
-    if not torch.isfinite(total) or total <= 0:
-        raw = uniform.clone()
-    else:
-        raw = raw / total
-    return (1.0 - floor) * raw + floor * uniform
 
 
 @torch.no_grad()

@@ -1,4 +1,4 @@
-"""Fixed validation probe batches and their z_train/z_test: synthetic kernel families, posterior probes, TabICL and analytic PIT."""
+"""Fixed validation probe batches and their z_train/z_test: size grid, posterior probe and TabICL PIT."""
 
 from __future__ import annotations
 
@@ -9,16 +9,13 @@ import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
 
-from copula_inter.baselines.classical_kernels import DEFAULT_FAMILIES
 from copula_inter.data.dataset import (
     collate_fn,
 )
 from copula_inter.data.gp_episodes import generate_fixed_gp_batch
-from copula_inter.data.gp_kernels import KERNEL_REGISTRY
 from copula_inter.marginal.backends import BackendMarginal
 from copula_inter.marginal.pit import (
     TabICLLike,
-    gp_analytical_pit,
     gp_analytical_posterior,
     normalize_targets,
     run_pit,
@@ -50,17 +47,6 @@ def _sigma_stats(Sigma: torch.Tensor, mask: torch.Tensor) -> dict:
     }
 
 
-def _corr_quality(off_pred: np.ndarray, off_ora: np.ndarray) -> dict:
-    """MSE, MAE, Pearson r and signed bias of predicted vs oracle off-diagonal correlations (1-D arrays)."""
-    diff = off_pred - off_ora
-    mse = float(np.mean(diff**2))
-    mae = float(np.mean(np.abs(diff)))
-    bias = float(np.mean(diff))
-    std_p, std_o = off_pred.std(), off_ora.std()
-    pearson = float(np.corrcoef(off_pred, off_ora)[0, 1]) if (std_p > 1e-12 and std_o > 1e-12) else 0.0
-    return {"mse": mse, "mae": mae, "pearson": pearson, "bias": bias}
-
-
 def _name_seed(base_seed: int, name: str) -> int:
     """Deterministic per-name seed derived from base_seed (zlib.crc32)."""
     return base_seed + (zlib.crc32(name.encode()) % 10_000)
@@ -69,51 +55,6 @@ def _name_seed(base_seed: int, name: str) -> int:
 def _macro_average(values: list[float]) -> float:
     """Unweighted mean of the finite values, NaN if none."""
     return float(np.mean(values)) if values else float("nan")
-
-
-def _build_synthetic_kernel_batches(cfg: DictConfig, device: str) -> dict[str, dict]:
-    """Fixed probe episodes per kernel family for the kernel_fit/<family> metrics.
-
-    For each family in cfg.baselines.kernels, generate synth_n_episodes episodes
-    with that kernel forced, a per-family fixed seed, and P/N ranges from
-    baselines.probe_* (not cfg.data), with kernel metadata. Built once.
-    """
-    bcfg = cfg.get("baselines", {}) or {}
-    families = list(bcfg.get("kernels") or DEFAULT_FAMILIES)
-    n_episodes = int(bcfg.get("synth_n_episodes", 64))
-    base_seed = int(bcfg.get("synth_seed", 20260718))
-    probe_P_min = int(bcfg.get("probe_P_min", 32))
-    probe_P_max = int(bcfg.get("probe_P_max", 512))
-    probe_N_min = int(bcfg.get("probe_N_min", 8))
-    probe_N_max = int(bcfg.get("probe_N_max", 1024))
-
-    # The probes are pure-GP episodes of one forced kernel family: an SCM residual run
-    # (data.scm_residual.enabled) would otherwise draw SCM tables and its episode filters
-    # reject most of them, so generate_fixed_gp_batch runs out of top-up rounds.
-    probe_data: dict = {
-        "kernel": None,
-        "systematic_composition": False,
-        "P_min": probe_P_min,
-        "P_max": probe_P_max,
-        "N_min": probe_N_min,
-        "N_max": probe_N_max,
-    }
-    if cfg.data.get("scm_residual") is not None:
-        probe_data["scm_residual"] = {"enabled": False}
-
-    batches: dict[str, dict] = {}
-    for family in families:
-        if family not in KERNEL_REGISTRY:
-            continue  # not standalone-generatable (e.g. an unregistered composite)
-        family_seed = _name_seed(base_seed, family)
-        synth_cfg = OmegaConf.merge(
-            cfg,
-            OmegaConf.create({"seed": family_seed, "data": probe_data | {"kernel": family}}),
-        )
-        episodes = generate_fixed_gp_batch(synth_cfg, n_episodes, return_kernel_metadata=True)
-        batch = collate_fn(episodes)
-        batches[family] = {"episodes": episodes, "batch": {k: v.to(device) for k, v in batch.items()}}
-    return batches
 
 
 def size_grid_key(P: int, N: int) -> str:
@@ -162,7 +103,7 @@ def _build_size_grid_batches(cfg: DictConfig, device: str) -> dict[tuple[int, in
                 try:
                     post = gp_analytical_posterior(ep)
                 except (KeyError, NotImplementedError):
-                    continue  # rare unsupported kernel schema, as in kernel_fit/*
+                    continue  # rare unsupported kernel schema, as in the oracle limit
                 oracle_total[e] = post["nll_post"] / n_te
                 oracle_copula[e] = post["nll_post_copula"] / n_te
             batch = collate_fn(episodes)
@@ -192,7 +133,7 @@ def _build_posterior_probe_batches(cfg: DictConfig, device: str) -> dict:
         {"episodes": [CPU episode dicts], "batch": collated batch on device}, same order.
     """
     bcfg = cfg.get("baselines", {}) or {}
-    n_episodes = int(bcfg.get("posterior_probe_n_episodes", 64))
+    n_episodes = int(bcfg.get("posterior_probe_n_episodes", 32))
     base_seed = int(bcfg.get("synth_seed", 20260718)) + 2  # +1 is _compute_tabicl_z_train_gap's
     probe_cfg = OmegaConf.merge(cfg, OmegaConf.create({"seed": base_seed}))
     episodes = generate_fixed_gp_batch(probe_cfg, n_episodes, return_kernel_metadata=True)
@@ -287,64 +228,3 @@ def _build_tabicl_val_z(
     for batch_idx, batch in enumerate(val_loader):
         cache[batch_idx] = _tabicl_pit_batch(batch, tabicl_marginal, k_folds, device)
     return cache
-
-
-@torch.no_grad()
-def _build_analytic_val_z(
-    val_loader: Iterable[dict[str, torch.Tensor]],
-    val_episodes_meta: dict[int, list[dict]],
-    device: str,
-) -> dict[int, dict[str, torch.Tensor]]:
-    """Exact GP PIT (pit.gp_analytical_pit) of every val episode, computed once.
-
-    Gives the oracle_diag/* metrics analytic z when the val batches carry a
-    TabICL PIT. Uses val_episodes_meta's cached factors; device is unused.
-
-    Returns:
-        Same structure as _build_tabicl_val_z.
-    """
-    cache: dict[int, dict[str, torch.Tensor]] = {}
-    for batch_idx, batch in enumerate(val_loader):
-        eps_b = val_episodes_meta.get(batch_idx)
-        if not eps_b:
-            continue
-        B, P_max = batch["y_train"].shape
-        N_max = int(batch["y_test"].shape[1])
-        z_train = torch.zeros(B, P_max)
-        z_test = torch.zeros(B, N_max)
-        log_pdf_test = torch.zeros(B, N_max)
-        for b, ep in enumerate(eps_b[:B]):
-            try:
-                pit_out = gp_analytical_pit(ep)
-            except (KeyError, NotImplementedError):
-                continue  # rare unsupported kernel schema, as elsewhere
-            zt = pit_out["z_train"].detach().float().cpu().reshape(-1)
-            zs = pit_out["z_test"].detach().float().cpu().reshape(-1)
-            lp = pit_out["log_pdf_test"].detach().float().cpu().reshape(-1)
-            z_train[b, : zt.shape[0]] = zt
-            z_test[b, : zs.shape[0]] = zs
-            log_pdf_test[b, : lp.shape[0]] = lp
-        cache[batch_idx] = {
-            "z_train": z_train,
-            "z_test": z_test,
-            "log_pdf_test": log_pdf_test,
-        }
-    return cache
-
-
-@torch.no_grad()
-def _build_tabicl_kernel_fit_z(
-    synth_kernel_batches: dict,
-    tabicl_marginal: TabICLLike,
-    k_folds: int,
-    device: str,
-) -> dict[str, dict[str, torch.Tensor]]:
-    """TabICL PIT of each kernel_fit/<family> probe set, computed once.
-
-    Returns:
-        {family: {"z_train", "z_test", "log_pdf_test"}}, as _build_tabicl_val_z.
-    """
-    return {
-        family: _tabicl_pit_batch(probe["batch"], tabicl_marginal, k_folds, device)
-        for family, probe in synth_kernel_batches.items()
-    }

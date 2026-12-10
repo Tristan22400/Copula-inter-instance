@@ -1,6 +1,6 @@
 ---
 name: wandb-results
-description: Read and compare copula training runs from wandb (project iliass-lasri-team/copula-inter-instance) — full NLL split into marginal + copula against independence and the GP oracle, best steps, the size_fit (P, N) grid — and say which run is best. Use when asked for the results, status or comparison of training jobs, or which model/marginal/training recipe is best.
+description: Read and compare copula training runs from wandb (project iliass-lasri-team/copula-inter-instance) — full NLL split into marginal + copula against independence, the gap to the GP oracle limit, best steps, the size_fit (P, N) grid — and say which run is best. Use when asked for the results, status or comparison of training jobs, or which model/marginal/training recipe is best.
 ---
 
 # Reading copula training results from wandb
@@ -28,7 +28,7 @@ Keys (Hydra `key=value` overrides, never `--flags`):
 | `ids=[a,b]` | Explicit wandb run ids; filter, since and states are then ignored |
 | `since=YYYY-MM-DD` | Only runs created on or after this date |
 | `states=[running,finished]` | Default; add `crashed` or `killed` to include those |
-| `sort_by=full` | Or `copula_exact`, `excess`, `marginal`, `grid` |
+| `sort_by=full` | Or `copula`, `marginal`, `gap_oracle`, `grid`; `copula_exact` and `excess_copula` only for older runs (a run lacking the field sorts last) |
 | `out=<file>.json` | Also write the per-run records (see section 5) |
 
 Hydra's override grammar rejects `(`, `|` and similar characters in unquoted values. Prefer plain substrings such as `filter=_PN_` or `filter=_nano_`. If you need a real regex, quote it inside the override: `'filter="^(FT|PT)_"'`.
@@ -39,11 +39,21 @@ All values are nats per test point, read at the last validation step. Lower is b
 
 $$\text{full} = \underbrace{-\tfrac1N\textstyle\sum_i\log f(y_i)}_{\text{marginal}} + \underbrace{c}_{\text{copula}},\qquad c = -\tfrac1N\log c_R(\mathbf u)$$
 
+What a run logs (`val/` prefix):
+
+| Key | Meaning |
+|---|---|
+| `y_nll_total`, `y_nll_marginal`, `y_nll_copula` | full, marginal and copula NLL on the run's own marginal (TabICL or a generic backend) |
+| `y_nll_oracle_posterior` | the oracle limit $\text{oracle full}$: the exact GP-posterior NLL |
+| `era5_fit/*` | real-ERA5 NLLs per region, not read by the report |
+| `size_fit/<cell>/gap_nll`, summary `size_fit/<cell>/copula_headroom` | size grid, only with `baselines.size_grid_enabled=true` |
+
 - **Independence is $c=0$:** the marginal column is the run's full NLL without a copula. A copula $c<0$ helps; $c>0$ is worse than independence.
-- **The oracle is the GP posterior:** oracle full = oracle marginal + oracle copula, with oracle copula $= -$headroom.
-- **Excess** over the oracle = marginal excess + copula excess. Use it to see which part to improve.
-- **copula exact z** is the copula NLL on analytic $z$, where the marginal is exact. It measures how much GP correlation the model learned. The `copula` column is measured on the learned marginal's $z$, so it also rewards dependence left in the marginal's PIT residuals. A large live-$z$ copula gain with an exact-$z$ value near 0 means the copula is fitting marginal errors, not the GP.
-- **Size grid** (runs with `baselines.size_grid_enabled=true`): the copula NLL on exact $z$ per cell $(P, N) \in \{10, 32, 100, 316, 1000\} \times \{10, 100, 1000\}$, 32 episodes per cell. It is computed as $c_{P,N}=\texttt{gap\_nll}-H_{P,N}$.
+- **Gap to oracle** $=\text{full}-\text{oracle full}\ \ge 0$ in expectation: what is left to the oracle limit, marginal and copula together. It does not say which part is missing.
+  - Live-generation runs measure the oracle limit on the validation episodes themselves, so the gap is paired.
+  - Runs on on-disk validation data measure it on a separate 32-episode probe, so the gap is indicative only.
+- **Older runs** also logged `oracle_diag/copula_nll` and `oracle_diag/copula_headroom`. The report then adds the oracle split (oracle copula $=-$headroom, oracle marginal = oracle full $-$ oracle copula), the excess of each part, and a `copula exact z` column (the copula NLL on analytic $z$, where the marginal is exact). For newer runs these columns are absent from the tables and NaN in the records.
+- **Size grid:** the copula NLL on exact $z$ per cell $(P, N) \in \{10, 32, 100, 316, 1000\} \times \{10, 100, 1000\}$, 32 episodes per cell, computed as $c_{P,N}=\texttt{gap\_nll}-H_{P,N}$ with $H$ the summary headroom.
   - Two tables: by context size $P$ (mean over $N$) and by query size $N$ (mean over $P$).
   - Independence is 0 and the oracle is $-H$. The oracle gain grows with $N$ and shrinks with $P$ (at $P = 1000$ it is about $-0.013$, below the noise), so read small-$P$, large-$N$ cells for copula quality.
   - `captured` = grid mean / oracle grid mean.
@@ -52,25 +62,26 @@ $$\text{full} = \underbrace{-\tfrac1N\textstyle\sum_i\log f(y_i)}_{\text{margina
 
 ## 3. Comparing runs fairly
 
-1. **Compare full NLLs only within one validation table.** The report starts a new table for each oracle full value. Fixed-size runs ($P=32$, $N=256$) and variable-size runs (`data.P_min`/`P_max`) use different validation sets.
-2. **Check the marginal setup list before crediting a marginal.**
+1. **Compare full NLLs only within one validation table.** The report starts a new table for each oracle limit value; runs without one go in their own table. Fixed-size runs ($P=32$, $N=256$) and variable-size runs (`data.P_min`/`P_max`) use different validation sets.
+2. **The oracle limit is no longer paired with an exact-$z$ copula.** The gap to oracle mixes the marginal and the copula; to isolate the copula, compare the `copula` column between runs that share the marginal, or use the size grid.
+3. **Check the marginal setup list before crediting a marginal.**
    - A full-NLL difference between two runs with different `marginal_ckpt` or `pit_ckpt` is mostly a marginal difference.
-   - Runs resumed from `F_nano_*_A` use short Phase-A marginals (200–300 steps), not the ERA5-finetuned ones. Compare them to the FT runs on the copula columns and the grid only.
-3. **Report the full NLL** (the project rule), then its split.
-4. **Noise:** the grid uses 32 episodes per cell. Differences below about 0.005 nats in the grid mean, or about 0.002 in the exact-$z$ copula, are not reliable.
-5. **Running runs** are read at their latest step. Say so, and give the step.
+   - Runs resumed from `F_nano_*_A` use short Phase-A marginals (200-300 steps), not the ERA5-finetuned ones. Compare them to the FT runs on the copula column and the grid only.
+4. **Report the full NLL** (the project rule), then its split.
+5. **Noise:** the grid uses 32 episodes per cell. Differences below about 0.005 nats in the grid mean are not reliable.
+6. **Running runs** are read at their latest step. Say so, and give the step.
 
 ## 4. Answering "which is best"
 
-- **Best predictive model:** the lowest full NLL within one validation set, among runs at comparable steps.
-- **Best copula:** the lowest copula on exact $z$, plus the grid mean, with no cell above 0 at small $P$.
+- **Best predictive model:** the lowest full NLL within one validation table, among runs at comparable steps. Quote its gap to oracle.
+- **Best copula:** the lowest `copula` column among runs with the same marginal, plus the size-grid mean with no cell above 0 at small $P$. For older runs, `copula exact z` is the cleaner measure of learned GP correlation.
 
 Give both when they disagree, and say whether the gap from the leader comes from the marginal or the copula. Keep the answer to tables plus a short verdict, following the user's style.
 
 ## 5. Using the records in a notebook
 
 `out=<file>.json` writes one record per run:
-- `last`, `best_full`, `best_copula_exact`: the section-2 decomposition (`full`, `marginal`, `copula`, `copula_exact`, `oracle_*`, `excess*`, `step`).
+- `last`, `best_full`, `best_copula_exact`: the section-2 decomposition (`full`, `marginal`, `copula`, `oracle_full`, `gap_oracle`, `step`, and `copula_exact`, `headroom`, `oracle_copula`, `oracle_marginal`, `excess*`). The last group is NaN for runs without `oracle_diag/*` keys, and `best_copula_exact` is then null.
 - `grid_first`, `grid_last`: `cells` and `oracle_cells` (keyed `P10_N100`), `per_P` / `oracle_per_P`, `per_N` / `oracle_per_N`, `mean`, `oracle_mean`, `captured`. The per-size keys are strings once written as JSON.
 
 `notebooks/experiments.ipynb` (branch `real-data-datasets`) calls the runner through `wandb_report(name, *overrides)`, caches the records in `results/experiments/wandb_report_<name>.json`, and reruns it while a cached run is still running. The report holds final-step values only. For training curves, read `scan_history` (the notebook's `history()` helper).

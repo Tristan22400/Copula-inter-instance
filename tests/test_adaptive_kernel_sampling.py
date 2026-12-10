@@ -1,4 +1,4 @@
-"""Tests for adaptive kernel-family sampling: the weight update (_update_adaptive_kernel_weights) and weighted chain sampling (kernel_weights=None is uniform)."""
+"""Tests for weighted kernel-chain sampling (kernel_weights=None is uniform)."""
 
 from __future__ import annotations
 
@@ -11,132 +11,9 @@ from omegaconf import OmegaConf
 
 from copula_inter.data.gp_kernels import _COMPOSABLE_KERNELS
 from copula_inter.data.kernel_sampling import _sample_kernel_chain_structure, _weights_for_pool
-from copula_inter.training import adaptive_sampling as train
 
 if TYPE_CHECKING:
     from omegaconf import DictConfig
-
-
-def _uniform_weights() -> torch.Tensor:
-    n = len(_COMPOSABLE_KERNELS)
-    return torch.full((n,), 1.0 / n, dtype=torch.float32)
-
-
-def test_update_weights_sums_to_one() -> None:
-    prev = _uniform_weights()
-    metrics = {
-        "oracle_diag/kernel_fit/rbf/gap_nll": 0.4,
-        "oracle_diag/kernel_fit/matern32/gap_nll": 0.05,
-    }
-    out = train._update_adaptive_kernel_weights(prev, metrics, lr=1.0, floor=0.05)
-    assert torch.isclose(out.sum(), torch.tensor(1.0), atol=1e-5)
-
-
-def test_update_weights_biases_toward_worse_family() -> None:
-    """A family with a larger gap gains more weight."""
-    prev = _uniform_weights()
-    metrics = {
-        "oracle_diag/kernel_fit/rbf/gap_nll": 0.45,
-        "oracle_diag/kernel_fit/matern32/gap_nll": 0.05,
-    }
-    out = train._update_adaptive_kernel_weights(prev, metrics, lr=1.0, floor=0.05)
-    i_rbf = _COMPOSABLE_KERNELS.index("rbf")
-    i_mat = _COMPOSABLE_KERNELS.index("matern32")
-    assert out[i_rbf] > out[i_mat]
-    assert out[i_rbf] > prev[i_rbf]  # rbf's share grew from uniform
-
-
-def test_update_weights_respects_floor() -> None:
-    """No family drops below floor / n_families."""
-    n = len(_COMPOSABLE_KERNELS)
-    prev = _uniform_weights()
-    metrics = {
-        "oracle_diag/kernel_fit/rbf/gap_nll": 100.0,  # huge positive gap elsewhere
-    }
-    floor = 0.2
-    out = train._update_adaptive_kernel_weights(prev, metrics, lr=1.0, floor=floor)
-    min_allowed = floor * (1.0 / n)
-    assert (out >= min_allowed - 1e-6).all()
-
-
-def test_update_weights_missing_or_nan_signal_is_neutral() -> None:
-    """Missing or NaN gaps count as 0."""
-    prev = _uniform_weights()
-    metrics = {
-        "oracle_diag/kernel_fit/rbf/gap_nll": float("nan"),
-    }
-    out = train._update_adaptive_kernel_weights(prev, metrics, lr=1.0, floor=0.05)
-    assert torch.isfinite(out).all()
-    assert torch.isclose(out.sum(), torch.tensor(1.0), atol=1e-5)
-
-
-def test_update_weights_extreme_gap_does_not_overflow() -> None:
-    prev = _uniform_weights()
-    metrics = {
-        "oracle_diag/kernel_fit/rbf/gap_nll": -2e9,
-    }
-    out = train._update_adaptive_kernel_weights(prev, metrics, lr=1.0, floor=0.05)
-    assert torch.isfinite(out).all()
-    assert torch.isclose(out.sum(), torch.tensor(1.0), atol=1e-5)
-
-
-def test_update_weights_ignores_excluded_family_gap() -> None:
-    """An excluded family stays uniform whatever its gap."""
-    prev = _uniform_weights()
-    metrics = {
-        "oracle_diag/kernel_fit/periodic/gap_nll": 100.0,
-        "oracle_diag/kernel_fit/rbf/gap_nll": 0.4,
-    }
-    out_excluded = train._update_adaptive_kernel_weights(prev, metrics, lr=1.0, floor=0.05, exclude={"periodic"})
-    out_included = train._update_adaptive_kernel_weights(prev, metrics, lr=1.0, floor=0.05, exclude=None)
-    i_periodic = _COMPOSABLE_KERNELS.index("periodic")
-    # Excluded: periodic stays far below what its gap would give.
-    assert out_excluded[i_periodic] < out_included[i_periodic]
-    assert torch.isclose(out_excluded.sum(), torch.tensor(1.0), atol=1e-5)
-
-
-def test_signal_tabicl_uses_tabicl_gap_not_oracle_gap() -> None:
-    """signal="tabicl" uses gap_nll_tabicl."""
-    prev = _uniform_weights()
-    metrics = {
-        "oracle_diag/kernel_fit/rbf/gap_nll": 0.01,  # tiny under the oracle marginal
-        "kernel_fit/rbf/gap_nll_tabicl": 0.45,  # large under TabICL's real PIT
-        "oracle_diag/kernel_fit/matern32/gap_nll": 0.01,
-        "kernel_fit/matern32/gap_nll_tabicl": 0.01,
-    }
-    out = train._update_adaptive_kernel_weights(prev, metrics, lr=1.0, floor=0.05, signal="tabicl")
-    i_rbf = _COMPOSABLE_KERNELS.index("rbf")
-    i_mat = _COMPOSABLE_KERNELS.index("matern32")
-    assert out[i_rbf] > out[i_mat]
-    assert out[i_rbf] > prev[i_rbf]
-
-
-def test_signal_tabicl_falls_back_to_oracle_gap_when_missing() -> None:
-    """signal="tabicl" falls back to the oracle gap where gap_nll_tabicl is missing."""
-    prev = _uniform_weights()
-    metrics_tabicl_missing = {
-        "oracle_diag/kernel_fit/rbf/gap_nll": 0.45,
-        "oracle_diag/kernel_fit/matern32/gap_nll": 0.05,
-    }
-    out_tabicl = train._update_adaptive_kernel_weights(
-        prev, metrics_tabicl_missing, lr=1.0, floor=0.05, signal="tabicl"
-    )
-    out_oracle = train._update_adaptive_kernel_weights(
-        prev, metrics_tabicl_missing, lr=1.0, floor=0.05, signal="oracle"
-    )
-    assert torch.equal(out_tabicl, out_oracle)
-
-
-def test_signal_default_is_oracle() -> None:
-    """signal defaults to "oracle"."""
-    prev = _uniform_weights()
-    metrics = {
-        "oracle_diag/kernel_fit/rbf/gap_nll": 0.4,
-        "kernel_fit/rbf/gap_nll_tabicl": 999.0,  # must be ignored by default
-    }
-    out_default = train._update_adaptive_kernel_weights(prev, metrics, lr=1.0, floor=0.05)
-    out_explicit_oracle = train._update_adaptive_kernel_weights(prev, metrics, lr=1.0, floor=0.05, signal="oracle")
-    assert torch.equal(out_default, out_explicit_oracle)
 
 
 def _base_cfg(**data_overrides: Any) -> DictConfig:
@@ -184,21 +61,3 @@ def test_weights_for_pool_renormalizes_over_subset() -> None:
     weights[_COMPOSABLE_KERNELS.index("matern32")] = 1.0
     out = _weights_for_pool(["rbf", "matern32"], weights)
     assert out == [0.75, 0.25]
-
-
-def test_no_kernel_fit_signal_leaves_the_weights_alone() -> None:
-    """With startup_probes=false there are no kernel_fit/* metrics; the floor must not silently drag
-    the mixture to uniform while the logged weights still look like adaptation."""
-    from omegaconf import OmegaConf
-
-    from copula_inter.train import _update_kernel_sampling
-
-    n = len(_COMPOSABLE_KERNELS)
-    w = torch.zeros(n)
-    w[0] = 1.0
-    before = w.clone()
-    log: dict = {}
-    cfg = OmegaConf.create({"training": {"adaptive_kernel_floor": 0.05}, "data": {}})
-    _update_kernel_sampling(cfg, w, {"y_nll_total": 1.0}, log)
-    assert torch.equal(w, before)
-    assert log[f"val/kernel_sampling_weight/{_COMPOSABLE_KERNELS[0]}"] == 1.0

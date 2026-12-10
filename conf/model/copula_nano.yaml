@@ -71,7 +71,7 @@ training:
   # catch) before group_multiplier=1 stabilized it -- train.py deliberately
   # overlaps ALL live-generation workers' concurrent TabICL-checkpoint loads
   # at startup with the main process's own concurrent TabICL diagnostic
-  # loads (z_train gap check, kernel_fit cache, era5 probes) to save
+  # loads (z_train gap check, era5 probes) to save
   # wall-clock, and that startup burst turned out far more sensitive to
   # group_size than steady-state generation VRAM alone predicted. Net: not
   # worth the added complexity/risk for ~10% real throughput. If revisited,

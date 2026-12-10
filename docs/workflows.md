@@ -231,7 +231,7 @@ Without `training.live_generation=false`, episodes are generated live in
 DataLoader workers. Useful overrides:
 - `training.steps=500` for a bounded run;
 - `training.startup_probes=false` to skip building the fixed validation probes
-  (`kernel_fit/*`, `era5_fit/*`, `oracle_diag/*`);
+  (`era5_fit/*`, `size_fit/*`, the oracle limit `val/y_nll_oracle_posterior`);
 - `baselines.size_grid_enabled=true` to add `val/size_fit/*`: gap to the GP
   posterior and copula capture on a fixed grid of context sizes P and test-set
   sizes N (`baselines.size_grid_P`, `baselines.size_grid_N`), for runs trained
@@ -970,8 +970,8 @@ worse the predictive density is.
 
 `eval.runners.wandb_report` reads runs from wandb. It prints three things:
 
-- **Full NLL split:** the full validation NLL as marginal + copula, for the run and for the oracle. The marginal alone is the run's full NLL under independence.
-- **Best steps:** the step with the best full NLL, and the step with the best copula on analytic $z$.
+- **Full NLL split:** the full validation NLL as marginal + copula, with its gap to the oracle limit (`val/y_nll_oracle_posterior`). The marginal alone is the run's full NLL under independence. For runs on on-disk validation data the oracle limit comes from a separate 32-episode probe, so the gap is indicative only. Runs from before the analytic-$z$ diagnostics were removed also get the oracle split and the copula on analytic $z$; newer runs show blanks there.
+- **Best steps:** the step with the best full NLL (and, for older runs, the best copula on analytic $z$).
 - **Size grid:** the analytic-$z$ copula NLL for each context size $P$.
 
 Run it on a compute node: the frontend's CPU can't import numpy. It reads credentials from `~/.netrc`.
