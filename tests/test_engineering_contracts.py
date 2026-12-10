@@ -321,7 +321,7 @@ def test_eval_uses_configured_dataset_directory_in_cache_key() -> None:
 
 def test_backend_registry_capabilities() -> None:
     assert set(COPULA_BACKBONES) == {"tabicl", "kumo_small"}
-    assert set(GENERIC_MARGINAL_BACKENDS) == {"tabpfn35_fast", "kumo_small"}
+    assert set(GENERIC_MARGINAL_BACKENDS) == {"tabpfn35_fast", "kumo_small", "kumo_large"}
     assert all(name == backend.name for name, backend in BACKENDS.items())
     assert set(BACKENDS) == set(TIER0_PATTERNS)
     with pytest.raises(ValueError, match="does not support"):

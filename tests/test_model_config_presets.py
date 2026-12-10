@@ -57,6 +57,8 @@ def test_copula_nano_resolves_scratch_backbone() -> None:
 def test_copula_nano_builds_and_runs_forward() -> None:
     """copula_nano builds via build_copula_transformer and runs a CPU forward."""
     cfg = _compose("copula_nano")
+    with open_dict(cfg):
+        cfg.model.num_components = 1  # these check the single-Gaussian head
     torch.manual_seed(0)
     model = build_copula_transformer(cfg)
     model.train()  # eval() would route through TabICL's inference manager,
@@ -99,6 +101,8 @@ def test_copula_head_accepts_half_precision_backbone_features() -> None:
 def test_copula_nano_builds_and_runs_covnorm_head() -> None:
     """copula_nano's head emits (W, s) and builds a unit-diagonal PSD Sigma."""
     cfg = _compose("copula_nano")
+    with open_dict(cfg):
+        cfg.model.num_components = 1  # these check the single-Gaussian head
     torch.manual_seed(0)
     model = build_copula_transformer(cfg)
     model.train()

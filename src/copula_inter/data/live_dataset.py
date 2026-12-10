@@ -34,6 +34,28 @@ from copula_inter.marginal.pit import configure_tabicl_inference_amp, load_tabic
 _MAIN_PROCESS_GEN_THREADS = 8
 
 
+def _context_k_folds(cfg: DictConfig) -> int:
+    """Folds of the context PIT (z_train) of generated episodes; 0 skips it (z_train = 0).
+
+    A batched marginal backend (TabPFN, Kumo) whose copula reads the raw context target
+    (model.y_train_input=replace, the default) never looks at z_train, so the K-fold passes are skipped unless
+    data.z_train_context_pit=true: one forward pass per episode instead of K + 1. Every other setting uses
+    data.z_train_tabicl_k_folds. Setting that to 0 by hand needs the same two conditions.
+    """
+    k = int(cfg.data.get("z_train_tabicl_k_folds", 10))
+    source = z_train_source_of(cfg)
+    mode = str((cfg.get("model") or {}).get("y_train_input", "none"))
+    skippable = source in GENERIC_MARGINAL_BACKENDS and mode == "replace"
+    if skippable and not bool(cfg.data.get("z_train_context_pit", False)):
+        return 0
+    if k <= 0 and not skippable:
+        raise ValueError(
+            "data.z_train_tabicl_k_folds=0 needs a generic marginal backend as data.z_train_source "
+            f"and model.y_train_input=replace (got {source!r} and {mode!r}): z_train is otherwise an input."
+        )
+    return k
+
+
 @contextlib.contextmanager
 def limited_main_process_threads(n: int = _MAIN_PROCESS_GEN_THREADS) -> Iterator[None]:
     """Context manager capping torch's intra-op threads for generation in the main process."""
@@ -151,7 +173,7 @@ class LiveGPDataset(IterableDataset):
         raw_y_override = z_train_source in _RAW_Y_SOURCES
         tabicl_model = None
         gen_device = "cpu"
-        tabicl_k_folds = int(cfg.data.get("z_train_tabicl_k_folds", 10))
+        tabicl_k_folds = _context_k_folds(cfg)
         tabicl_split_calib_frac = (
             float(cfg.data.get("z_train_split_calib_frac", 1.0)) if z_train_source == "tabicl_split" else 0.0
         )
@@ -362,7 +384,7 @@ def build_fixed_live_val_batches(
         )
     tabicl_model = None
     pit_device = "cpu"
-    tabicl_k_folds = int(cfg.data.get("z_train_tabicl_k_folds", 10))
+    tabicl_k_folds = _context_k_folds(cfg)
     tabicl_split_calib_frac = (
         float(cfg.data.get("z_train_split_calib_frac", 1.0)) if z_train_source == "tabicl_split" else 0.0
     )

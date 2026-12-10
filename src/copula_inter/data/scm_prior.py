@@ -40,14 +40,16 @@ from torch import Tensor
 
 from copula_inter.type_aliases import Device, HasDataConfig
 
-# TabICLv2's graph SCM only; TabICLv1's mlp / tree / mix SCMs are not offered.
-SCM_PRIOR_TYPES = ("graph_scm",)
+# TabICLv2's graph SCM, or NVIDIA's Kumo Tabular SCM prior ("kumo_scm", kumo_prior.py: mixed
+# numerical / categorical columns; categories enter as their integer codes, missingness is off);
+# TabICLv1's mlp / tree / mix SCMs are not offered.
+SCM_PRIOR_TYPES = ("graph_scm", "kumo_scm")
 # The coupled mode (a_g^2 = 1 - lambda, normalized kernel) was removed; configs that still ask
 # for it are refused rather than silently switched.
 AMPLITUDE_MODES = ("decoupled",)
 # scm_prior_type codes saved per episode (-1: a GP-prior episode of an SCM-enabled run).
 # 0 and 1 were TabICLv1's mlp_scm and tree_scm in earlier datasets; they are not reused.
-SCM_PRIOR_CODES = {"graph_scm": 2}
+SCM_PRIOR_CODES = {"graph_scm": 2, "kumo_scm": 3}
 GP_EPISODE_PRIOR_CODE = -1
 # mean_family of an SCM episode (the mean bank's codes are 0 linear, 1 exponential, 2 anomaly):
 # its mean is the saved mean_train / mean_test vectors, not a mean-bank function.
@@ -281,6 +283,41 @@ def _prior_module(name: str) -> types.ModuleType:
     return importlib.import_module(f"tabicl.prior.{name}")
 
 
+@lru_cache(maxsize=1)
+def _kumo_prior() -> Any:
+    """The Kumo Tabular prior (regression), without missing values: the copula pipeline has no NaN path."""
+    from sdm import Task
+
+    from copula_inter.data.kumo_prior import make_prior
+
+    return make_prior(
+        Task.regression,
+        structured_missingness_prob=0.0,
+        mcar_missingness_prob=0.0,
+        near_empty_missingness_prob=0.0,
+        latent_driver_missingness_prob=0.0,
+    )
+
+
+def _draw_kumo_table(T: int, d: int) -> tuple[Tensor, Tensor, bool]:
+    """Draw a Kumo-prior table of T rows and d feature columns (categories as float codes)."""
+    prior = _kumo_prior()
+    out = prior.sample(T, schema=prior.schema_sampler.sample(num_columns=d))
+    if out is None:
+        return torch.zeros(T, d), torch.zeros(T), False
+    features, target = out
+    columns: dict[str, Tensor] = {}
+    if features.numerical_columns:
+        columns.update(zip(features.numerical_columns, features.numerical.float().unbind(-1), strict=True))
+    if features.categorical_columns:
+        columns.update(zip(features.categorical_columns, features.categorical.code.float().unbind(-1), strict=True))
+    X = torch.stack([columns[name] for name in sorted(columns, key=lambda n: int(n.rsplit("_", 1)[1]))], dim=-1)
+    y = target.numerical.float()[:, 0]
+    ok = bool(torch.isfinite(X).all()) and bool(torch.isfinite(y).all()) and float(y.std()) > 1e-6
+    # A constant column z-scores to zeros downstream; only a table with no varying column is useless.
+    return X, y, ok and bool((X.std(0) > 0).any())
+
+
 @dataclass
 class ScmDraw:
     """B graph-SCM tables of T rows and d features (float32 on the requested device)."""
@@ -297,8 +334,10 @@ def _v2_prior_config() -> Any:
     return _prior_module("graph_lib._config").PriorConfig(**V2_REGRESSOR_PRIOR_CONFIG)
 
 
-def _draw_table(T: int, d: int) -> tuple[Tensor, Tensor, bool]:
-    """Draw a graph-SCM table and check that every requested column is usable."""
+def _draw_table(T: int, d: int, prior_type: str = "graph_scm") -> tuple[Tensor, Tensor, bool]:
+    """Draw a table of the given SCM prior and check that every requested column is usable."""
+    if prior_type == "kumo_scm":
+        return _draw_kumo_table(T, d)
     config = _v2_prior_config()
     scm = _prior_module("_graph_scm").GraphSCM(
         regression=True,
@@ -347,7 +386,7 @@ def sample_scm_tables(B: int, T: int, d: int, prior_type: str, *, device: Device
     rejected table is redrawn up to _MAX_TABLE_ATTEMPTS times, then returned with valid=False.
     """
     if prior_type not in SCM_PRIOR_TYPES:
-        raise ValueError(f"prior_type={prior_type!r}; expected one of {SCM_PRIOR_TYPES} (TabICLv2's prior)")
+        raise ValueError(f"prior_type={prior_type!r}; expected one of {SCM_PRIOR_TYPES}")
     X = torch.zeros(B, T, d, dtype=torch.float32)
     g = torch.zeros(B, T, dtype=torch.float32)
     valid = torch.zeros(B, dtype=torch.bool)
@@ -358,7 +397,7 @@ def sample_scm_tables(B: int, T: int, d: int, prior_type: str, *, device: Device
     try:
         for b in range(B):
             for _ in range(_MAX_TABLE_ATTEMPTS):
-                Xb, yb, ok = _draw_table(T, d)
+                Xb, yb, ok = _draw_table(T, d, prior_type)
                 if ok:
                     X[b], g[b], valid[b] = Xb, yb, True
                     break

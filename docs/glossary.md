@@ -102,6 +102,11 @@ checkpoint trained before that date; a checkpoint without the key loads as `none
 own value. At matched K (1-10, SCM prior, 100k steps) `replace` matches `none` on the
 synthetic GP cells and is 0.01-0.02 nats better on ERA5.
 
+**`z_train_context_pit`.** `data.z_train_context_pit=false` (default) skips the K-fold PIT of the context
+rows (`z_train` = 0, one forward pass per generated episode instead of K + 1) for a batched backend
+(`tabpfn35_fast`, `kumo_small`, `kumo_large`) with `y_train_input=replace`, which never reads `z_train`.
+`true` keeps it; `none`/`append` checkpoints and the TabICL sources always compute it.
+
 **`z_train_source`.** Which marginal produces the PIT for generated episodes:
 `analytic`, `tabicl`, `tabicl_split` (query scored against a disjoint
-calibration split), `tabpfn35_fast` or `kumo_small`.
+calibration split), `tabpfn35_fast`, `kumo_small` or `kumo_large`.

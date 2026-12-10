@@ -117,5 +117,5 @@ exclude = ["tabicl_upstream/", "_upstream/"]
 
 [[tool.mypy.overrides]]
 # Vendored upstream code: analysed for the types our code uses, never reported.
-module = ["tabicl.*"]
+module = ["tabicl.*", "copula_inter.data.kumo_prior"]
 ignore_errors = true

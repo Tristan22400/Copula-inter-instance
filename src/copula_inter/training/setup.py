@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import math
 import os
 from dataclasses import dataclass, field
@@ -189,18 +190,27 @@ def get_gpu_peak_flops(device: int = 0) -> float:
     return _GPU_PEAK_FLOPS_DEFAULT
 
 
-def _inherit_y_train_input(cfg: DictConfig, ckpt_path: str) -> None:
-    """Keep the resumed checkpoint's model.y_train_input: its weights were trained on that input.
+# Model keys a resumed run takes from its checkpoint (the weights were trained with them), with
+# the value a checkpoint saved before the key existed had: y_train_input (none = PIT z_train) and
+# the mixture shape (K=1, global weights before the default became K=16, context on 2026-12-10).
+_RESUME_INHERITED_MODEL_KEYS: dict[str, object] = {
+    "y_train_input": "none",
+    "num_components": 1,
+    "mixture_weights": "global",
+    "mixture_means": False,
+}
 
-    A checkpoint saved without the key predates it and conditioned on the PIT z_train ("none").
-    """
+
+def _inherit_checkpoint_model_keys(cfg: DictConfig, ckpt_path: str) -> None:
+    """Keep the resumed checkpoint's input mode and mixture shape: its weights were trained with them."""
     saved = torch.load(ckpt_path, map_location="cpu", weights_only=False).get("cfg")
     saved_model = (saved.get("model") if saved is not None else None) or {}
-    mode = str(saved_model.get("y_train_input", "none"))
-    current = str(cfg.model.get("y_train_input", "none"))
-    if mode != current:
-        print(f"[train] model.y_train_input={mode!r} from the resumed checkpoint (config had {current!r}).")
-        OmegaConf.update(cfg, "model.y_train_input", mode, force_add=True)
+    for key, legacy in _RESUME_INHERITED_MODEL_KEYS.items():
+        value = saved_model.get(key, legacy)
+        current = cfg.model.get(key, legacy)
+        if value != current:
+            print(f"[train] model.{key}={value!r} from the resumed checkpoint (config had {current!r}).")
+            OmegaConf.update(cfg, f"model.{key}", value, force_add=True)
 
 
 def prepare_training_inputs(cfg: DictConfig) -> str | None:
@@ -214,7 +224,7 @@ def prepare_training_inputs(cfg: DictConfig) -> str | None:
         if not os.path.isfile(resolved):
             raise FileNotFoundError(f"training.resume_ckpt not found: {resolved}")
         t.resume_ckpt = resolved
-        _inherit_y_train_input(cfg, resolved)
+        _inherit_checkpoint_model_keys(cfg, resolved)
 
     if bool(t.get("live_generation", False)) and t.get("live_source", "gp") == "era5":
         for key in ("corpus_dir", "val_corpus_dir"):
@@ -634,6 +644,16 @@ def build_data_loaders(
                 print(f"[train] training.max_shards={max_shards}: {len(full_dataset)} episodes of {t.dataset_dir}.")
             if overlay is not None:
                 print(f"[train] PIT overlay {overlay} of dataset_dir and val_dataset_dir.")
+                with open(
+                    os.path.join(t.dataset_dir, "..", "overlays", str(overlay), "overlay.json"), encoding="utf-8"
+                ) as f:
+                    overlay_folds = int(json.load(f).get("k_folds", 1))
+                y_mode = str(cfg.model.get("y_train_input", "none"))
+                if overlay_folds == 0 and y_mode != "replace":
+                    raise ValueError(
+                        f"PIT overlay {overlay} scores the query rows only (k_folds=0: z_train is zeros), "
+                        f"but model.y_train_input={y_mode!r} reads z_train; use y_train_input=replace."
+                    )
             n = len(full_dataset)
             # training.val_dataset_dir: a separate held-out set shared by runs (every training
             # episode is then used); else val is carved out of dataset_dir.

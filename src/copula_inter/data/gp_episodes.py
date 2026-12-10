@@ -877,7 +877,7 @@ def marginal_pit_tables(
     """(z_train, z_test, log_pdf_test) of a batch of tables under a frozen marginal model.
 
     z_train is the K-fold PIT of the P context rows (each fold predicted from the
-    other folds), z_test the PIT of the N query rows given all P context rows, and
+    other folds; zeros for TabICL with k_folds=0, which scores the query rows only), z_test the PIT of the N query rows given all P context rows, and
     log_pdf_test their log-density in raw-y nats. Targets are z-scored per table
     before the model sees them. The model is TabICL when tabicl_model is given,
     else the backend named by marginal_backend (GENERIC_MARGINAL_BACKENDS).
@@ -894,15 +894,33 @@ def marginal_pit_tables(
 
         y_train_scaled = ((y_train - y_mean) / y_std).unsqueeze(-1)  # (B, P, 1)
         y_test_scaled = ((y_test - y_mean) / y_std).unsqueeze(-1)  # (B, N, 1)
-        tabicl_pit = run_pit_batched(
-            tabicl_model,
-            x_norm_train,
-            y_train_scaled,
-            x_norm_test,
-            y_test_scaled,
-            k_folds=k_folds,
-            Y_train_raw=y_train.unsqueeze(-1),
-        )
+        if k_folds == 0:
+            # Query rows only: one forward with the full context; z_train is left at 0 (a copula with
+            # model.y_train_input=replace never reads it).
+            from copula_inter.marginal.pit import _run_pit_batched_impl
+
+            tabicl_pit = _run_pit_batched_impl(
+                tabicl_model,
+                x_norm_train,
+                y_train_scaled,
+                x_norm_test,
+                y_test_scaled,
+                0,
+                1e-6,
+                fold_subset=[],
+                Y_train_raw=y_train.unsqueeze(-1),
+            )
+            tabicl_pit["z_train"] = torch.zeros_like(y_train).unsqueeze(-1)
+        else:
+            tabicl_pit = run_pit_batched(
+                tabicl_model,
+                x_norm_train,
+                y_train_scaled,
+                x_norm_test,
+                y_test_scaled,
+                k_folds=k_folds,
+                Y_train_raw=y_train.unsqueeze(-1),
+            )
         z_train = tabicl_pit["z_train"].squeeze(-1)  # (B, P)
         z_test = tabicl_pit["z_test"].squeeze(-1)  # (B, N)
         # Jacobian back to raw-y nats: log p_raw = log p_scaled - log(std).

@@ -73,6 +73,14 @@ The `default` queue follows the clock (Europe/Paris), and `status` shows the
 cap for a job starting now:
 - on a weekday, a job may not cross 09:00 or 19:00; one submitted from 17:00
   may cross 19:00;
+- **daytime quota** (Mon-Fri 09:00-19:00, per cluster and per day): at most 2 h
+  on all the cores of the cluster, i.e. $\sum_j \text{cores}_j \cdot h_j^{day} \le 2\,\text{h}\times\text{cores}_{cluster}$.
+  Exceeding it triggers a warning email to the support staff (happened on Lille
+  chicoree, 2026-12-04: 4 jobs x 16 cores x ~2 h10 = 106 %). So `status`/`submit`
+  cap a default-queue job starting in daytime at 1.5 h. Parallel jobs add up:
+  before launching several daytime jobs on one cluster, run
+  `ssh grenoble.g5k.remote 'ssh <site> usagepolicycheck -t'`; otherwise prefer
+  Abaca/Grenoble, or wait for 17:00 (the 17:00-19:00 part does not count) or the night;
 - outside weekends a job lasts at most 14 h;
 - from Friday evening a job may run until Monday 09:00.
 
