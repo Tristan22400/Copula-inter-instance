@@ -36,3 +36,6 @@ oar_logs/
 # Shared worktree root for every agent; legacy per-agent paths are symlinks to it
 /.worktrees/
 /.claude/worktrees
+
+# sdm >= 0.3 unpacked from its wheel for scripts/generate_kumo_prior.sh (the kumo extra pins < 0.3)
+.sdm030/

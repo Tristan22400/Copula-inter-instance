@@ -182,6 +182,10 @@ tag for non-TabICL backbones), so they load wherever a TabICL checkpoint does.
   as the `tabicl` package, and `tests/test_tabicl_vendored.py` checks that
   `import tabicl` resolves to this copy. To upgrade, replace the tree with the
   new upstream tag, re-apply `dfca17b`, and rerun the full suite.
+- **`third_party/EpICL/`** is a git submodule (github.com/ElSacho/EpICL), used only by the
+  BeyondArena EpICL comparison (`scripts/beyondarena/epicl_paper_protocol.py`, which puts its
+  `src/` on `sys.path`). `git submodule update --init third_party/EpICL` fetches it; ruff and
+  mypy skip `third_party/`.
 - TabPFN is licence-gated. It needs a PriorLabs API key whose account has
   accepted the TabPFN-3.5 licence; `credentials.export_tabpfn_token()` resolves
   it (environment, `.env`, `~/.config/copula-inter/`; see workflows.md,
