@@ -494,6 +494,10 @@ z_train_marginal_ckpt: null
 # still governs where the fold count is a free choice (the kernel_fit/<family>
 # probes, the z_train mix-gap measurement).
 z_train_tabicl_k_folds: 5
+# The K-fold passes that give the context rows their z_train are skipped (z_train = 0, one forward pass per
+# episode instead of K + 1) when z_train_source is a batched backend (tabpfn35_fast, kumo_small, kumo_large) and
+# model.y_train_input=replace, since the copula then never reads z_train. true keeps them.
+z_train_context_pit: false
 # Calibration-pool size for z_train_source=tabicl_split's
 # run_pit_calib_split_batched call, as a fraction of P (the episode's
 # training-set size): P_C = max(1, round(z_train_split_calib_frac * P)).
@@ -639,6 +643,12 @@ repit_source_dir: null
 repit_overlay: null
 # Re-PIT only the first repit_max_shards shards of repit_source_dir (null: all).
 repit_max_shards: null
+# copula_inter.resplit_dataset: write a copy of the dataset repit_source_dir (its pit/) to
+# resplit_out_dir (a new dataset directory; pit/ goes inside) in which every episode's P + N rows
+# are pooled and cut again with a uniform random context/query split (same P and N). The analytic
+# placeholders (z, log_pdf, mu_star, sigma_star) are not carried over: PIT it with repit_dataset.
+resplit_out_dir: null
+resplit_max_shards: null
 
 # Save the oracle correlation R_star (N x N) in on-disk shards (generate_pit_dataset). false cuts
 # an N=256 episode from ~270 KB to ~12 KB; training never reads R_star.

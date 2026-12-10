@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import math
 import os
 from dataclasses import dataclass, field
@@ -643,6 +644,16 @@ def build_data_loaders(
                 print(f"[train] training.max_shards={max_shards}: {len(full_dataset)} episodes of {t.dataset_dir}.")
             if overlay is not None:
                 print(f"[train] PIT overlay {overlay} of dataset_dir and val_dataset_dir.")
+                with open(
+                    os.path.join(t.dataset_dir, "..", "overlays", str(overlay), "overlay.json"), encoding="utf-8"
+                ) as f:
+                    overlay_folds = int(json.load(f).get("k_folds", 1))
+                y_mode = str(cfg.model.get("y_train_input", "none"))
+                if overlay_folds == 0 and y_mode != "replace":
+                    raise ValueError(
+                        f"PIT overlay {overlay} scores the query rows only (k_folds=0: z_train is zeros), "
+                        f"but model.y_train_input={y_mode!r} reads z_train; use y_train_input=replace."
+                    )
             n = len(full_dataset)
             # training.val_dataset_dir: a separate held-out set shared by runs (every training
             # episode is then used); else val is carved out of dataset_dir.

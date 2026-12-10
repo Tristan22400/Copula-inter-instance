@@ -48,6 +48,7 @@ def test_valid_z_train_sources_matches_documented_set() -> None:
         "tabicl_split",
         "tabpfn35_fast",
         "kumo_small",
+        "kumo_large",
         "y_train",
     }
 

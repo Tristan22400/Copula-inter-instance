@@ -299,13 +299,14 @@ def _mixed_column_episodes() -> tuple[torch.Tensor, ...]:
     return torch.as_tensor(X_train), torch.as_tensor(Y_train), torch.as_tensor(X_test)
 
 
-def test_kumo_batched_path_matches_the_library_call() -> None:
+@pytest.mark.parametrize("backend", ["kumo_small", "kumo_large"])
+def test_kumo_batched_path_matches_the_library_call(backend: str) -> None:
     """kumo_native_quantiles (batched torch recipe + one network forward) equals KumoTabular(..., recipe=kumo_recipe())."""
-    _require("kumo_small", "sdm")
+    _require(backend, "sdm")
     from copula_inter.marginal.backends import make_regressor
     from copula_inter.marginal.kumo_marginal import _library_quantiles, kumo_native_quantiles
 
-    model = make_regressor("kumo_small", device="cpu")
+    model = make_regressor(backend, device="cpu")
     xc, yc, xq = _mixed_column_episodes()
     with torch.no_grad():
         fast = kumo_native_quantiles(model, xc, yc, xq)

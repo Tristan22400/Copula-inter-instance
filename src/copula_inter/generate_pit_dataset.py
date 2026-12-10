@@ -61,6 +61,8 @@ from copula_inter.data.manifest import (
 from copula_inter.marginal.pit import gp_analytical_posterior
 
 _MAX_CUSOLVER_RETRIES = 8
+_MAX_SHARD_REDRAWS = 20  # whole-shard redraws (new seed and shape) when the SCM gates exhaust the top-up rounds
+_SHARD_REDRAW_STRIDE = 7_000_003
 
 
 def _is_transient_cusolver_error(exc: BaseException) -> bool:
@@ -373,18 +375,30 @@ def main(cfg: DictConfig) -> None:
             # Per-shard seed from the global shard index.
             if base_seed is not None:
                 cfg.seed = base_seed + shard_idx
-            episodes = _generate_shard_with_oom_retry(
-                cfg,
-                n_this,
-                device,
-                tabicl_model=tabicl_model,
-                tabicl_k_folds=tabicl_k_folds,
-                tabicl_split_calib_frac=tabicl_split_calib_frac,
-                marginal_backend=marginal_backend,
-                marginal_regressor=marginal_regressor,
-                max_chunk=cfg.data.get("generate_chunk_size", None),
-                return_kernel_metadata=store_posterior,
-            )
+            # A shape (d, P, N) is pinned per shard; one whose SCM gates reject nearly everything
+            # exhausts the top-up rounds. Redraw the whole shard (new seed, new shape) instead of
+            # leaving a hole in the prefix: shard i stays a deterministic function of the settings and i.
+            for attempt in range(_MAX_SHARD_REDRAWS + 1):
+                if base_seed is not None:
+                    cfg.seed = base_seed + shard_idx + attempt * _SHARD_REDRAW_STRIDE
+                try:
+                    episodes = _generate_shard_with_oom_retry(
+                        cfg,
+                        n_this,
+                        device,
+                        tabicl_model=tabicl_model,
+                        tabicl_k_folds=tabicl_k_folds,
+                        tabicl_split_calib_frac=tabicl_split_calib_frac,
+                        marginal_backend=marginal_backend,
+                        marginal_regressor=marginal_regressor,
+                        max_chunk=cfg.data.get("generate_chunk_size", None),
+                        return_kernel_metadata=store_posterior,
+                    )
+                    break
+                except RuntimeError as err:
+                    if "could not assemble" not in str(err) or attempt == _MAX_SHARD_REDRAWS:
+                        raise
+                    warnings.warn(f"shard {shard_idx}: {err} Redrawing the shard (attempt {attempt + 1}).")
             if store_posterior:
                 episodes = [with_posterior_oracle(ep) for ep in episodes]
             # Don't store R_prior and Sigma_star (reconstructed at load), nor R_star when

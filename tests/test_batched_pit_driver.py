@@ -67,6 +67,24 @@ def test_fused_folds_equal_the_per_fold_pit(P: int, K: int) -> None:
     assert sum(m for m, _, _ in calls[:-1]) == B * min(K, P)  # every (fold, episode) once
 
 
+def test_zero_folds_skips_the_context_pit_and_keeps_the_test_pass() -> None:
+    rng = np.random.default_rng(2)
+    X_train, X_test = rng.normal(size=(3, 12, 2)), rng.normal(size=(3, 5, 2))
+    Y_train, Y_test = rng.normal(size=(3, 12)), rng.normal(size=(3, 5))
+    calls: list[int] = []
+
+    def pit_fn(*args: list) -> tuple[np.ndarray, np.ndarray]:
+        calls.append(len(args[0]))
+        return _gaussian_pit(*args)
+
+    skipped = run_kfold_pit_batched(pit_fn, X_train, Y_train, X_test, Y_test, k_folds=0)
+    folded = run_kfold_pit_batched(_gaussian_pit, X_train, Y_train, X_test, Y_test, k_folds=5)
+    assert calls == [3]  # one call: the test pass over the whole context
+    np.testing.assert_array_equal(skipped["z_train"], np.zeros((3, 12), dtype=np.float32))
+    np.testing.assert_array_equal(skipped["z_test"], folded["z_test"])
+    np.testing.assert_array_equal(skipped["log_pdf_test"], folded["log_pdf_test"])
+
+
 def test_max_cells_splits_calls_without_changing_the_result() -> None:
     rng = np.random.default_rng(1)
     X_train, X_test = rng.normal(size=(6, 21, 3)), rng.normal(size=(6, 4, 3))

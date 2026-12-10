@@ -40,6 +40,17 @@ __all__ = [
 
 # Tier-0 parameter patterns per backbone: the label path, output norms and the
 # quantile decoder (tests/test_marginal_backbones.py checks each matches).
+
+# KumoTabular (task="regression", small and large share the layout): target encoders of both stages, the ICL
+# norms and the quantile head.
+_KUMO_TIER0 = (
+    r"^models\.regression\.row_embedding\.y_lin\.",
+    r"^models\.regression\.icl_block\.y_lin\.",
+    r"^models\.regression\.icl_block\.layers\.\d+\.(query_norm|key_value_norm)\.",
+    r"^models\.regression\.icl_block\.norm\.",
+    r"^models\.regression\.icl_block\.head\.",
+)
+
 TIER0_PATTERNS: dict[str, tuple[str, ...]] = {
     "tabicl": (
         r"^icl_predictor\.y_encoder\.",
@@ -60,15 +71,8 @@ TIER0_PATTERNS: dict[str, tuple[str, ...]] = {
         r"^heads\.mlp_regression\.",
         r"^heads\.output_projection\.",
     ),
-    # KumoTabular (task="regression"): target encoders of both stages, the ICL
-    # norms and the quantile head.
-    "kumo_small": (
-        r"^models\.regression\.row_embedding\.y_lin\.",
-        r"^models\.regression\.icl_block\.y_lin\.",
-        r"^models\.regression\.icl_block\.layers\.\d+\.(query_norm|key_value_norm)\.",
-        r"^models\.regression\.icl_block\.norm\.",
-        r"^models\.regression\.icl_block\.head\.",
-    ),
+    "kumo_small": _KUMO_TIER0,
+    "kumo_large": _KUMO_TIER0,
 }
 
 
@@ -205,7 +209,7 @@ def backend_quantiles(
         from copula_inter.marginal.tabpfn_marginal import tabpfn_quantiles
 
         model_quantiles: Callable[..., torch.Tensor] = tabpfn_quantiles
-    elif name == "kumo_small":
+    elif name in ("kumo_small", "kumo_large"):
         from copula_inter.marginal.kumo_marginal import kumo_quantiles
 
         model_quantiles = kumo_quantiles
@@ -255,7 +259,7 @@ def backend_pit(
         from copula_inter.marginal.tabpfn_marginal import tabpfn_pit
 
         model_pit: Callable[..., tuple[torch.Tensor, torch.Tensor]] = tabpfn_pit
-    elif name == "kumo_small":
+    elif name in ("kumo_small", "kumo_large"):
         from copula_inter.marginal.kumo_marginal import kumo_pit
 
         model_pit = kumo_pit
@@ -340,7 +344,7 @@ def _trainable_module(name: str, regressor: Any) -> nn.Module:
     """The nn.Module inside a regressor whose parameters Phase A trains."""
     if name == "tabpfn35_fast":
         return cast("nn.Module", regressor.module)  # TabPFNMarginal -> TabPFNRegressor.model_
-    if name == "kumo_small":
+    if name in ("kumo_small", "kumo_large"):
         return cast("nn.Module", regressor)  # KumoTabular is itself the module
     raise ValueError(f"No trainable module known for backbone {name!r}.")
 

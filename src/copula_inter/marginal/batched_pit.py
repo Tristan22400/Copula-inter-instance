@@ -173,10 +173,14 @@ def run_kfold_pit_batched(
     """Batched context cross-fitting plus a full-context PIT for labeled query rows.
 
     Targets are scaled by the caller. Returns z_train (B, P), z_test (B, N)
-    and log_pdf_test (B, N) in the scaled units.
+    and log_pdf_test (B, N) in the scaled units. k_folds=0 skips the context
+    cross-fitting (z_train = 0), one forward pass instead of k_folds + 1 passes.
     """
     max_cells = DEFAULT_MAX_CELLS if max_cells is None else max_cells
-    z_train = run_context_pit_batched(pit_fn, X_train, Y_train, k_folds, eps, seed, max_cells)
+    if int(k_folds) <= 0:  # no context PIT: z_train is zeros (the caller's copula never reads it)
+        z_train = np.zeros(X_train.shape[:2], dtype=np.float32)
+    else:
+        z_train = run_context_pit_batched(pit_fn, X_train, Y_train, k_folds, eps, seed, max_cells)
     u_test, log_pdf_test = _chunked_pit(pit_fn, list(X_train), list(Y_train), list(X_test), list(Y_test), max_cells)
     return {
         "z_train": z_train,

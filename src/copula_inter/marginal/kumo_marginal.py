@@ -36,9 +36,13 @@ __all__ = [
     "kumo_native_quantiles",
     "kumo_pit",
     "kumo_run_pit_batched",
+    "kumo_large_run_pit_batched",
+    "KUMO_SIZES",
 ]
 
 KUMO_SIZE = "small"
+# Backend name -> Kumo Tabular weights variant (nvidia/Kumo-Tabular small / large).
+KUMO_SIZES = {"kumo_small": "small", "kumo_large": "large"}
 KUMO_NATIVE_PROBS = np.arange(1, 1000) / 1000.0
 
 
@@ -70,11 +74,11 @@ def kumo_recipe() -> sdm.processing.Recipe:
     )
 
 
-def make_kumo_regressor(device: str | None = None) -> KumoTabular:
-    """The pretrained Kumo Tabular regressor (an nn.Module, in eval mode)."""
+def make_kumo_regressor(device: str | None = None, size: str = KUMO_SIZE) -> KumoTabular:
+    """The pretrained Kumo Tabular regressor of the given weights variant (an nn.Module, in eval mode)."""
     from sdm.models import KumoTabular
 
-    return KumoTabular(task="regression", size=KUMO_SIZE, pretrained=True, device=device or "cpu")
+    return KumoTabular(task="regression", size=size, pretrained=True, device=device or "cpu")
 
 
 def kumo_quantiles(
@@ -259,10 +263,27 @@ def kumo_run_pit_batched(
     k_folds: int = 10,
     eps: float = 1e-6,
     seed: int = 0,
+    backend: str = "kumo_small",
 ) -> dict:
     """run_pit_batched for Kumo, via the shared K-fold driver (folds and episodes batched) and its full distribution."""
     from copula_inter.marginal.batched_pit import backend_pit_fn, run_kfold_pit_batched
 
     return run_kfold_pit_batched(
-        backend_pit_fn("kumo_small", regressor), X_train, Y_train, X_test, Y_test, k_folds=k_folds, eps=eps, seed=seed
+        backend_pit_fn(backend, regressor), X_train, Y_train, X_test, Y_test, k_folds=k_folds, eps=eps, seed=seed
+    )
+
+
+def kumo_large_run_pit_batched(
+    regressor: KumoTabular,
+    X_train: np.ndarray,
+    Y_train: np.ndarray,
+    X_test: np.ndarray,
+    Y_test: np.ndarray,
+    k_folds: int = 10,
+    eps: float = 1e-6,
+    seed: int = 0,
+) -> dict:
+    """kumo_run_pit_batched for the large weights (the backend registry names one function per backend)."""
+    return kumo_run_pit_batched(
+        regressor, X_train, Y_train, X_test, Y_test, k_folds=k_folds, eps=eps, seed=seed, backend="kumo_large"
     )

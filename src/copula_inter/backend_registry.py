@@ -23,7 +23,7 @@ class Backend:
 
 
 # The three marginals: TabICL v2, PriorLabs TabPFN-3.5 (Fast checkpoint) and
-# NVIDIA Kumo Tabular (small). The weights variant is part of the name, so a
+# NVIDIA Kumo Tabular (small, large). The weights variant is part of the name, so a
 # z_train_source recorded in a manifest or results cache names exact weights.
 BACKENDS = {
     spec.name: spec
@@ -40,6 +40,13 @@ BACKENDS = {
             "kumo_small",
             0,
             batched_pit="copula_inter.marginal.kumo_marginal:kumo_run_pit_batched",
+            autoregressive=True,
+            native_quantiles=999,
+        ),
+        Backend(
+            "kumo_large",
+            0,
+            batched_pit="copula_inter.marginal.kumo_marginal:kumo_large_run_pit_batched",
             autoregressive=True,
             native_quantiles=999,
         ),

@@ -7,7 +7,7 @@ generic K-fold loop (eval/metrics/joint_nll.kfold_loo_pit).
     tabicl: TabICL v2 (native quantiles).
     tabpfn35_fast: PriorLabs TabPFN-3.5, Fast checkpoint (marginal/tabpfn_marginal.py);
         needs TABPFN_TOKEN with the TabPFN-3.5 licence accepted at https://ux.priorlabs.ai.
-    kumo_small: NVIDIA Kumo Tabular, small (marginal/kumo_marginal.py).
+    kumo_small, kumo_large: NVIDIA Kumo Tabular, small / large (marginal/kumo_marginal.py).
 
 The per-episode quantiles of tabpfn35_fast and kumo_small are their batched
 quantile functions at batch size one, so the two paths agree by construction.
@@ -112,10 +112,10 @@ def _make_pretrained_regressor(name: str, device: "str | None" = None) -> Any:
         from copula_inter.marginal.tabpfn_marginal import make_tabpfn_regressor
 
         return make_tabpfn_regressor(device=device)
-    if name == "kumo_small":
-        from copula_inter.marginal.kumo_marginal import make_kumo_regressor
+    if name in ("kumo_small", "kumo_large"):
+        from copula_inter.marginal.kumo_marginal import KUMO_SIZES, make_kumo_regressor
 
-        return make_kumo_regressor(device=device)
+        return make_kumo_regressor(device=device, size=KUMO_SIZES[name])
     raise ValueError(f"Unknown marginal backend '{name}', choose from {list(MARGINAL_BACKENDS)}.")
 
 
@@ -134,7 +134,7 @@ def quantiles(
         from copula_inter.marginal.tabicl_regressor import tabicl_quantiles
 
         return tabicl_quantiles(regressor, X_context, y_context, X_query, probs)
-    if name in ("tabpfn35_fast", "kumo_small"):
+    if name in ("tabpfn35_fast", "kumo_small", "kumo_large"):
         import torch
 
         from copula_inter.marginal.finetune_adapters import backend_quantiles
