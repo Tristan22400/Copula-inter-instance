@@ -28,8 +28,10 @@ defaults:
 seed: 42
 
 model:
-  num_components: 1
-  mixture_weights: global  # global or context attention; used when num_components > 1
+  # Gaussian copula mixture size K (1 = single Gaussian). Resuming a checkpoint
+  # (training.resume_ckpt) keeps its own K/mixture_weights/mixture_means.
+  num_components: 16
+  mixture_weights: context  # context attention or global; used when num_components > 1
   mixture_means: false  # per-component mean mu_k (Gaussian mixture copula); needs num_components > 1
   # Feed the backbone the frozen marginal's mean/log-spread at every row (two extra columns).
   marginal_features: false
