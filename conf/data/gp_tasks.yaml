@@ -597,13 +597,15 @@ z_train_corruption_rho_beta_b: 1.5
 #   y = a_g g~(x) + r(x) + eps,   r ~ GP(0, K),   eps ~ N(0, sigma_n^2),
 # g~ the SCM target standardized over the episode. lambda = 0 is TabICLv2's i.i.d. prior,
 # lambda = 1 the zero-mean GP prior. The analytic oracle is conditional on g (which no model
-# sees), so data.z_train_source must be a learned marginal. Off by default;
-# conf/experiment/scm_residual.yaml enables it.
+# sees), so data.z_train_source must be a learned marginal. On by default (experiment=gp
+# and experiment=finetune_era5 switch it off).
 scm_residual:
-  enabled: false
+  enabled: true
   prob: 1.0                  # per-call probability of an SCM episode (else a GP episode)
   prior_type: graph_scm      # TabICLv2's graph SCM prior (its regressor's pretraining prior); the only option
-  lambda_p0: 0.2             # probability of an i.i.d. TabICLv2 episode (no residual, a_g = 1)
+  # 0 and 0.2 are the values the saved dataset tabiclv2_logp_split4_filtered was generated with. p0 = 0:
+  # an i.i.d. episode has R* = I, no copula information, so min_copula_information rejects it anyway.
+  lambda_p0: 0.0             # probability of an i.i.d. TabICLv2 episode (no residual, a_g = 1)
   lambda_p1: 0.2             # probability of a zero-mean GP episode (a_g = 0)
   allow_analytic_pit: false  # diagnostics only: analytic z uses g and leaks it
   min_query_mse_gain: 0.01   # relative MSE gain over the context mean on final query targets; null disables

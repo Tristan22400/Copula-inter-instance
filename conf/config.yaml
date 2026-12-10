@@ -99,7 +99,9 @@ training:
   # (different dataset/config) from an existing checkpoint's weights, where
   # continuing the old run's schedule wouldn't make sense.
   resume_reset_schedule: false
-  dataset_dir: ./data/systematic_composition-k5/pit
+  # Default: the saved TabICLv2 graph-SCM + GP-residual dataset (800k episodes, PIT from the
+  # base TabICLv2 regressor), read from disk. live_generation=true generates episodes instead.
+  dataset_dir: ./data/tabiclv2_logp_split4_filtered/pit
   # Target validation-set size, shared by both the on-disk path (below, capped
   # at the dataset's total episode count) and live_generation (live_dataset.py)
   # — same knob so the val plots (e.g. val/corr_density_analytic_z) are comparable in
@@ -111,7 +113,7 @@ training:
   val_drop_constant_context: false
   # On-disk held-out set for validation, shared across runs (null: carve val_episodes out of
   # dataset_dir). Its episodes must not be in dataset_dir (generate it with another seed).
-  val_dataset_dir: null
+  val_dataset_dir: ./data/tabiclv2_val_split4_filtered/pit
   # Name of a PIT overlay (copula_inter.repit_dataset): the same tables with z_train, z_test and
   # log_pdf_test from another marginal model, read from <dataset>/overlays/<name> beside
   # dataset_dir and val_dataset_dir (both need it). null reads the datasets' own PIT.
@@ -137,8 +139,8 @@ training:
   # Live generation: skip dataset_dir entirely and generate episodes on the
   # fly via DataLoader workers (see live_dataset.py) — no disk reads/writes
   # for training data. Temporary, storage-constrained-environment mode;
-  # false (default) uses the on-disk dataset_dir pipeline unchanged.
-  live_generation: true
+  # false (default) reads the on-disk dataset_dir.
+  live_generation: false
   # Which live_generation episode source to use, only when live_generation=
   # true. "gp" (default): synthetic GP kernels via live_dataset.py, unchanged
   # behavior. "era5": real, worldwide ARCO-ERA5 2m-temperature episodes via

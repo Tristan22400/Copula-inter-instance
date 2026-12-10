@@ -1,5 +1,13 @@
 # @package _global_
-# The plain GP prior, generated live: conf/config.yaml and conf/data/gp_tasks.yaml as they are,
-# without the default scm_residual preset.
+# The plain GP prior, generated live (no SCM, no saved dataset): switches off the defaults of
+# conf/config.yaml and conf/data/gp_tasks.yaml (SCM + GP residual prior read from disk).
 #
 #   python -m copula_inter.train experiment=gp
+data:
+  scm_residual:
+    enabled: false
+
+training:
+  live_generation: true
+  dataset_dir: ./data/systematic_composition-k5/pit
+  val_dataset_dir: null

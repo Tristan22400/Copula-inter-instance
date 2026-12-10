@@ -11,6 +11,10 @@
 #                                          (or tabpfn35_fast; + data.z_train_marginal_ckpt)
 #   era5_live.val_corpus_dir=<dir>         held-out-year validation corpus
 #   era5_live.grid_size_min/max, era5_live.box_deg_min/max
+data:
+  scm_residual:
+    enabled: false   # real ERA5 episodes, not the SCM prior
+
 training:
   resume_required: true
   resume_reset_schedule: true
