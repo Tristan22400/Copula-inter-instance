@@ -154,7 +154,13 @@ def _load_episodes(
             f"global indices {spec.episode_offset}..{spec.episode_offset + n_ep - 1}"
         )
         print(f"  corpus={spec.era5.corpus_dir}")
-        if spec.era5.vary_geometry:
+        if spec.era5.scattered:
+            print(
+                f"  geometry: {spec.era5.n_points} scattered cells, P={spec.era5.n_context}, "
+                f"N={spec.era5.n_points - spec.era5.n_context}, split={spec.era5.split_mode} "
+                f"on cols {list(spec.era5.split_cols)}, box {spec.era5.box_deg_min}..{spec.era5.box_deg_max} deg"
+            )
+        elif spec.era5.vary_geometry:
             print("  geometry: per-episode grid_size/context fraction (era5_live ranges)")
         else:
             print(
@@ -179,6 +185,10 @@ def _load_episodes(
             ),
             max_months=spec.era5.max_months,
             standardize_y=spec.era5.standardize_y,
+            scattered=spec.era5.scattered,
+            n_points=spec.era5.n_points,
+            split_mode=spec.era5.split_mode,
+            split_cols=tuple(spec.era5.split_cols),
         )
         live_episodes = build_era5_eval_episodes(
             spec.era5.corpus_dir,
