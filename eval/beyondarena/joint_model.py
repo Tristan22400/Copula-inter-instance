@@ -438,6 +438,10 @@ class CJKumoFt(CopulaJointModel):
     ag_key, ag_name = "CJ-KUMOS-FT", "CJ-KumoS-ft"
 
 
+class CJKumoLPre(CopulaJointModel):
+    ag_key, ag_name = "CJ-KUMOL-PRE", "CJ-KumoL-pre"
+
+
 MODEL_CLASSES: dict[str, type[CopulaJointModel]] = {
     "tabicl-pre": CJTabICLPre,
     "tabicl-ft": CJTabICLFt,
@@ -445,4 +449,5 @@ MODEL_CLASSES: dict[str, type[CopulaJointModel]] = {
     "tabpfn-ft": CJTabPFNFt,
     "kumo-pre": CJKumoPre,
     "kumo-ft": CJKumoFt,
+    "kumol-pre": CJKumoLPre,
 }

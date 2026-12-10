@@ -91,7 +91,7 @@ markers = [
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-extend-exclude = ["tabicl_upstream", "*_upstream", ".claude/worktrees", ".codex"]
+extend-exclude = ["tabicl_upstream", "*_upstream", "third_party", ".claude/worktrees", ".codex"]
 
 [tool.ruff.lint]
 select = ["E9", "F", "I", "TC004"]
@@ -113,7 +113,7 @@ disallow_incomplete_defs = true
 check_untyped_defs = true
 warn_redundant_casts = true
 warn_unused_ignores = true
-exclude = ["tabicl_upstream/", "_upstream/"]
+exclude = ["tabicl_upstream/", "_upstream/", "third_party/"]
 
 [[tool.mypy.overrides]]
 # Vendored upstream code: analysed for the types our code uses, never reported.

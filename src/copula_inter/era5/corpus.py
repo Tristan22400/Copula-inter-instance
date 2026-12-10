@@ -11,7 +11,38 @@ from scipy.io.netcdf import netcdf_file
 
 from copula_inter.era5.fetch_static import STATIC_VARS, load_static
 
-__all__ = ["GlobalERA5Corpus", "load_shared_corpus_arrays", "STATIC_VARS"]
+__all__ = ["GlobalERA5Corpus", "load_shared_corpus_arrays", "split_order", "SPLIT_MODES", "STATIC_VARS"]
+
+SPLIT_MODES = ("random", "block", "halfspace", "axis")
+
+
+def split_order(xs: np.ndarray, n_context: int, mode: str, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+    """Row indices (context, queries) of xs (M, d) for one episode: the numpy twin of gp_episodes._split_order.
+
+    random: a uniform split; block: the M - n_context rows nearest to a random anchor row are
+    the queries (a hole in the context); halfspace: the queries are the rows furthest along a
+    random unit direction; axis: the same along one random column. Depends on xs only, never on y.
+    Context and queries are each returned in random order.
+    """
+    if mode not in SPLIT_MODES:
+        raise ValueError(f"split mode {mode!r} must be one of {SPLIT_MODES}")
+    M, d = xs.shape
+    n_query = M - n_context
+    score: np.ndarray
+    if mode == "random":
+        score = rng.random((M,))
+    elif mode == "block":
+        anchor = xs[int(rng.integers(M))]
+        score = -np.square(xs - anchor).sum(-1)
+    elif mode == "halfspace":
+        u = rng.standard_normal(d)
+        score = xs @ (u / max(float(np.linalg.norm(u)), 1e-12))
+    else:
+        score = xs[:, int(rng.integers(d))]
+    query = np.argpartition(-score, n_query - 1)[:n_query]
+    is_query = np.zeros(M, dtype=bool)
+    is_query[query] = True
+    return rng.permutation(np.nonzero(~is_query)[0]), rng.permutation(np.nonzero(is_query)[0])
 
 
 def _load_month(path: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, np.ndarray]]:
@@ -256,6 +287,66 @@ class GlobalERA5Corpus:
             "lat_bounds": (lat_c - half, lat_c + half),
             "lon_bounds": (lon_c - half, lon_c + half),
             "grid_size": grid_size,
+        }
+
+    def sample_episode_scattered(
+        self,
+        rng: np.random.Generator,
+        n_points: int,
+        n_context: int,
+        box_deg_range: tuple[float, float],
+        split_mode: str = "random",
+        split_cols: tuple[int, ...] = (0, 1),
+    ) -> dict | None:
+        """Like sample_episode_fixed_shape, but the n_points rows are a random subset of the box's native-grid cells (an irregular point cloud, not a lattice), split by split_mode.
+
+        split_mode is one of SPLIT_MODES (see split_order); it is applied to the columns
+        split_cols of (lon, lat, STATIC_VARS...), z-scored over the n_points rows, with lon
+        taken as a signed offset from the box centre so a box over the antimeridian is
+        contiguous. Context is n_context rows; every other row is a query. Returns None unless
+        the box holds at least n_points cells, so all episodes share P and N.
+        """
+        if not (1 <= n_context <= n_points - 1):
+            return None
+        box_deg = float(rng.uniform(*box_deg_range))
+        half = box_deg / 2.0
+        lat_c = float(rng.uniform(-90.0 + half, 90.0 - half))
+        lon_c = float(rng.uniform(0.0, 360.0))
+
+        lat_mask = np.abs(self.lat - lat_c) <= half
+        dlon = ((self.lon - lon_c + 180.0) % 360.0) - 180.0
+        lon_mask = np.abs(dlon) <= half
+        row_idx = np.nonzero(lat_mask)[0]
+        col_idx = np.nonzero(lon_mask)[0]
+        if len(row_idx) * len(col_idx) < n_points:
+            return None
+
+        cell = rng.choice(len(row_idx) * len(col_idx), size=n_points, replace=False)
+        rows = row_idx[cell // len(col_idx)]
+        cols = col_idx[cell % len(col_idx)]
+
+        day_idx = int(rng.integers(0, self.n_days_total))
+        values = self._day_slice(day_idx)[rows, cols].astype(np.float64)
+        static_cols = [self.static[v][rows, cols] for v in STATIC_VARS]
+        coords = np.column_stack([self.lon[cols], self.lat[rows]] + static_cols).astype(np.float64)
+
+        geo = np.column_stack([dlon[cols], self.lat[rows] - lat_c] + static_cols)
+        xs = geo[:, list(split_cols)]
+        xs = (xs - xs.mean(0)) / np.maximum(xs.std(0), 1e-8)
+        context_idx, test_idx = split_order(xs, n_context, split_mode, rng)
+
+        from copula_inter.marginal.pit import normalize_features
+
+        x_train_norm, x_test_norm = normalize_features(coords[context_idx], coords[test_idx])
+        return {
+            "x_norm_train": x_train_norm.astype(np.float32),
+            "x_norm_test": x_test_norm.astype(np.float32),
+            "y_train": values[context_idx].astype(np.float32),
+            "y_test": values[test_idx].astype(np.float32),
+            "lat_bounds": (lat_c - half, lat_c + half),
+            "lon_bounds": (lon_c - half, lon_c + half),
+            # No grid: kept for the shared reporting keys.
+            "grid_size": int(round(n_points**0.5)),
         }
 
 

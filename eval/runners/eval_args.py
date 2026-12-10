@@ -13,6 +13,7 @@ from omegaconf import MISSING
 
 from copula_inter.backend_registry import EVAL_Z_TRAIN_SOURCES, get_backend
 from copula_inter.checkpoint_registry import resolve_checkpoint
+from copula_inter.era5.corpus import SPLIT_MODES
 from eval.configs.constants import (
     AR_CONDITIONINGS,
     AR_ORDERS,
@@ -44,6 +45,14 @@ class Era5Spec:
     box_deg_max: float = 25.0
     # Draw grid_size and context fraction per episode from era5_live's training ranges.
     vary_geometry: bool = False
+    # Draw n_points random native-grid cells per episode (an irregular cloud like the SCM episodes)
+    # instead of a grid_size^2 lattice, and split them with split_mode. P = n_context, N = n_points - P.
+    scattered: bool = False
+    n_points: int = 576
+    # random | block | halfspace | axis: the four splits of data/eval_varshape_v2 (scattered only).
+    split_mode: str = "random"
+    # Feature columns of (lon, lat, STATIC_VARS...) the non-random splits act on; default lon/lat.
+    split_cols: list[int] = field(default_factory=lambda: [0, 1])
     # Episodes per batched PIT call (fixed geometry only).
     pit_batch: int = 8
     # Z-score each episode's target before fitting the baselines and add log(std) back, so the
@@ -425,6 +434,13 @@ def validate_eval_spec(spec: EvalSpec) -> None:
     """Raise ValueError for an invalid or inconsistent specification."""
     check_choice("marginal.z_train_source", spec.marginal.z_train_source, EVAL_Z_TRAIN_SOURCES)
     check_choice("autoregressive.order", spec.autoregressive.order, AR_ORDERS)
+    check_choice("era5.split_mode", spec.era5.split_mode, SPLIT_MODES)
+    if spec.era5.scattered and spec.era5.vary_geometry:
+        raise ValueError("era5.scattered uses fixed P and N; unset era5.vary_geometry.")
+    if spec.era5.scattered and not 1 <= spec.era5.n_context < spec.era5.n_points:
+        raise ValueError("era5.scattered needs 1 <= era5.n_context < era5.n_points.")
+    if spec.era5.split_mode != "random" and not spec.era5.scattered:
+        raise ValueError("era5.split_mode other than random needs era5.scattered=true.")
     from eval.baselines.statistical import STAT_METHODS
 
     check_choices("baselines.extra", spec.baselines.extra, (*STAT_METHODS, "auto"))

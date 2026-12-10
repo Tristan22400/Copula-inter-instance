@@ -9,6 +9,9 @@ Geometry, centred area-uniformly over the globe:
         share P and N and are PIT'd in batches.
     vary_geometry=True: grid_size and n_context_frac drawn per episode from
         ranges (era5_live's training distribution); PIT per episode.
+scattered=True: n_points distinct native-grid cells drawn at random from the box (an
+    irregular cloud, not a lattice), split into context and queries by split_mode (random,
+    block, halfspace or axis), the four splits of the SCM holdout (data/eval_varshape_v2).
 d_x = 6: lon, lat and the four fetch_era5_static.STATIC_VARS fields.
 The PIT/chain/standardize_y packaging is eval/data/episode_packaging.py.
 """
@@ -50,11 +53,24 @@ def _draw_episode(
     box_deg_range: tuple[float, float],
     grid_size_range: tuple[int, int],
     n_context_frac_range: tuple[float, float],
+    scattered: bool = False,
+    n_points: int = 576,
+    split_mode: str = "random",
+    split_cols: tuple[int, ...] = (0, 1),
     max_redraws: int = 200,
 ) -> dict:
-    """One geographic draw with a full grid_size x grid_size block, redrawing from the same generator until one is found."""
+    """One geographic draw with a full grid_size x grid_size block (or n_points scattered cells), redrawing from the same generator until one is found."""
     for _ in range(max_redraws):
-        if vary_geometry:
+        if scattered:
+            ep = corpus.sample_episode_scattered(
+                rng,
+                n_points=n_points,
+                n_context=n_context,
+                box_deg_range=box_deg_range,
+                split_mode=split_mode,
+                split_cols=split_cols,
+            )
+        elif vary_geometry:
             ep = corpus.sample_episode(
                 rng,
                 grid_size_range=grid_size_range,
@@ -90,6 +106,10 @@ def build_era5_eval_episodes(
     vary_geometry: bool = False,
     grid_size_range: tuple[int, int] = (8, 28),
     n_context_frac_range: tuple[float, float] = (0.05, 0.4),
+    scattered: bool = False,
+    n_points: int = 576,
+    split_mode: str = "random",
+    split_cols: tuple[int, ...] = (0, 1),
     tabicl_model: TabICLLike | None = None,
     k_folds: int = 10,
     device: str | torch.device = "cpu",
@@ -131,6 +151,8 @@ def build_era5_eval_episodes(
     )
     check_pit_settings(settings, "ERA5")
 
+    if scattered and vary_geometry:
+        raise ValueError("era5.scattered uses fixed P and N; unset era5.vary_geometry.")
     if verbose:
         print(f"  [era5] loading corpus from {corpus_dir}")
     # Pass lazy explicitly (max_months is applied before the corpus' own heuristic).
@@ -153,6 +175,10 @@ def build_era5_eval_episodes(
             box_deg_range=box_deg_range,
             grid_size_range=grid_size_range,
             n_context_frac_range=n_context_frac_range,
+            scattered=scattered,
+            n_points=n_points,
+            split_mode=split_mode,
+            split_cols=tuple(split_cols),
         )
         raw.append(
             RawEpisode(
@@ -206,9 +232,13 @@ def era5_episode_fingerprint(
     marginal: str,
     max_months: Optional[int],
     standardize_y: bool = True,
+    scattered: bool = False,
+    n_points: int = 576,
+    split_mode: str = "random",
+    split_cols: tuple[int, ...] = (0, 1),
 ) -> dict:
     """Digest of what defines episode k on the ERA5 path (corpus, geometry, marginal), for the baseline cache."""
-    return {
+    fp: dict = {
         "source": "era5",
         # realpath so symlinked spellings of one corpus match.
         "corpus_dir": os.path.realpath(corpus_dir),
@@ -225,3 +255,12 @@ def era5_episode_fingerprint(
         # Changes the y the baselines are fitted on, hence every cached fit.
         "standardize_y": bool(standardize_y),
     }
+    if scattered:
+        # Absent for lattice episodes so their cached fits keep their identity.
+        fp["scattered"] = {
+            "n_points": int(n_points),
+            "split_mode": split_mode,
+            "split_cols": [int(c) for c in split_cols],
+        }
+        fp["grid_size"] = None
+    return fp

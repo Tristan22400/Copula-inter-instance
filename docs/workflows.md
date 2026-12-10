@@ -514,6 +514,20 @@ python -m eval.runners.eval_checkpoint era5.enabled=true n_episodes=400 \
 oarsub -S "./scripts/eval_checkpoint_era5.sh ckpt=<ckpt>"
 ```
 
+Scattered episodes (closer to the SCM training episodes): `era5.scattered=true` draws
+`era5.n_points` random native-grid cells from each box (an irregular cloud, not a
+lattice) and splits them with `era5.split_mode` in `random | block | halfspace | axis`,
+the four splits of `data/eval_varshape_v2` (`era5.split_cols` picks the columns of
+lon, lat, static fields the cut acts on; default lon/lat). P = `era5.n_context`,
+N = `era5.n_points - P`. One run per split mode; each has its own baseline-cache identity:
+
+```bash
+for m in random block halfspace axis; do
+  python -m eval.runners.eval_checkpoint era5.enabled=true era5.scattered=true \
+      era5.split_mode=$m n_episodes=400 ckpt=<ckpt>
+done
+```
+
 Differences from synthetic data:
 - Real data has no generating kernel, so the "Oracle" rows and the
   analytic GP rows are `nan`, and `marginal.z_train_source=oracle` is rejected.
