@@ -127,6 +127,8 @@ def _data_cfg(root: Path, P: int, N: int) -> DictConfig:
     cfg = OmegaConf.create({"data": OmegaConf.load(root / "conf" / "data" / "gp_tasks.yaml")})
     cfg.data.P_min = cfg.data.P_max = P
     cfg.data.N_min = cfg.data.N_max = N
+    if "scm_residual" in cfg.data:  # the golden pins the plain GP prior, not the default SCM prior
+        cfg.data.scm_residual.enabled = False
     return cfg
 
 

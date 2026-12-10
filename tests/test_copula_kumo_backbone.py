@@ -102,6 +102,7 @@ def test_nano_preset_builds_a_narrow_from_scratch_kumo() -> None:
     cfg = compose_config(config_dir(__file__), "config", ["model=copula_nano"])
     assert cfg.model.backbone == "kumo_small" and not cfg.model.kumo_pretrained
     cfg.model.rank = 8
+    cfg.model.num_components = 1
     model = build_copula_transformer(cfg)
     assert model.feature_dim == 128
     assert sum(p.numel() for p in model.parameters()) < 5_000_000

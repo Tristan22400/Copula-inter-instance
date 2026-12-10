@@ -34,23 +34,32 @@ def _compose(model_name: str) -> DictConfig:
 def test_copula_prod_resolves_pretrained_backbone() -> None:
     cfg = _compose("copula_prod")
     assert cfg.model.unfreeze_backbone is True
-    assert cfg.tabicl.pretrained is True
-    assert cfg.tabicl.ckpt  # non-empty HF checkpoint name; not downloaded here
+    assert cfg.model.backbone == "kumo_small" and cfg.model.kumo_pretrained is True
+    assert cfg.tabicl.pretrained is False  # the Kumo backbone replaces the TabICL one
     assert cfg.tabicl.pit_k_folds == 10
-    # No pit_ckpt: resolve_pit_ckpt uses tabicl.ckpt.
-    assert _resolve_pit_ckpt(cfg) == cfg.tabicl.ckpt
+    # The frozen TabICL marginal for the PIT comes from pit_ckpt, not from the backbone.
+    assert cfg.tabicl.pit_ckpt
+    assert _resolve_pit_ckpt(cfg) == cfg.tabicl.pit_ckpt
 
 
 def test_copula_nano_resolves_scratch_backbone() -> None:
     cfg = _compose("copula_nano")
-    assert cfg.tabicl.pretrained is False
-    # Shrunk width and depth.
+    assert cfg.model.backbone == "kumo_small" and cfg.model.kumo_pretrained is False
+    # Shrunk width and depth (random init, so no pretrained weights).
+    assert cfg.model.kumo_arch.icl_channels == 128
+    assert cfg.model.kumo_arch.num_icl_layers == 2
+    # The scratch backbone still has a PIT marginal via pit_ckpt.
+    assert cfg.tabicl.pit_ckpt
+    assert _resolve_pit_ckpt(cfg) == cfg.tabicl.pit_ckpt
+
+
+def test_copula_nano_tabicl_resolves_scratch_backbone() -> None:
+    cfg = _compose("copula_nano_tabicl")
+    assert cfg.model.backbone == "tabicl" and cfg.tabicl.pretrained is False
     assert cfg.tabicl.arch.embed_dim == 32
     assert cfg.tabicl.arch.col_num_blocks == 1
     assert cfg.tabicl.arch.row_num_blocks == 1
     assert cfg.tabicl.arch.icl_num_blocks == 2
-    # The scratch backbone still has a PIT marginal via pit_ckpt.
-    assert cfg.tabicl.pit_ckpt
     assert _resolve_pit_ckpt(cfg) == cfg.tabicl.pit_ckpt
 
 
